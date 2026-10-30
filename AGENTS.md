@@ -1,3 +1,8 @@
+<!--
+SPDX-FileCopyrightText: 2026 D1 Reimagined contributors
+SPDX-License-Identifier: GPL-2.0-or-later
+-->
+
 # AGENTS.md
 
 Guidelines for AI agents and automated tools working on shadPS4.

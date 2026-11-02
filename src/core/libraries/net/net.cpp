@@ -1960,6 +1960,65 @@ s32 PS4_SYSV_ABI sceNetRecv(OrbisNetId s, void* buf, u64 len, s32 flags) {
     return sceNetRecvfrom(s, buf, len, flags, nullptr, nullptr);
 }
 
+// D1_NET_DIAG=1: every 2 s, per socket, what the guest did with it - receive calls, bytes, calls that
+// found nothing, sends - and how many bytes the host holds unread for it. A client that stops calling
+// receive while it keeps sending shows as sends with no receives and a growing "waiting"; one that
+// calls but is handed nothing shows as empty receives with bytes waiting. (Run sense130, 2 Nov:
+// the client stopped reading the activity-host socket for 20 s in the Breach waves, kept sending,
+// and dropped the session.) Off by default; nothing changes without it.
+namespace {
+struct D1NetDiag {
+    u64 recv_calls = 0, recv_bytes = 0, recv_empty = 0, send_calls = 0, send_bytes = 0;
+    std::chrono::steady_clock::time_point since{};
+};
+bool D1NetDiagOn() {
+    static const bool on = [] {
+        const char* v = std::getenv("D1_NET_DIAG");
+        return v && *v == '1';
+    }();
+    return on;
+}
+std::mutex g_d1_net_diag_mutex;
+std::unordered_map<OrbisNetId, D1NetDiag> g_d1_net_diag; // guarded by g_d1_net_diag_mutex
+
+void D1NetDiagNote(OrbisNetId s, bool received, s32 res) {
+    if (!D1NetDiagOn()) {
+        return;
+    }
+    std::scoped_lock lk{g_d1_net_diag_mutex};
+    auto& d = g_d1_net_diag[s];
+    const auto now = std::chrono::steady_clock::now();
+    if (d.since == std::chrono::steady_clock::time_point{}) {
+        d.since = now;
+    }
+    if (received) {
+        ++d.recv_calls;
+        if (res > 0) {
+            d.recv_bytes += static_cast<u64>(res);
+        } else {
+            ++d.recv_empty;
+        }
+    } else {
+        ++d.send_calls;
+        if (res > 0) {
+            d.send_bytes += static_cast<u64>(res);
+        }
+    }
+    if (now - d.since < std::chrono::seconds(2)) {
+        return;
+    }
+    const auto readable = Core::Net::SocketBytesReadable(s);
+    const s64 waiting = readable.error == Error::Ok ? readable.value : 0;
+    LOG_INFO(Lib_Net,
+             "D1_NET_DIAG sock {}: {} ms: recv {} calls {} B {} empty; send {} calls {} B; waiting "
+             "{} B",
+             s, std::chrono::duration_cast<std::chrono::milliseconds>(now - d.since).count(),
+             d.recv_calls, d.recv_bytes, d.recv_empty, d.send_calls, d.send_bytes, waiting);
+    d = D1NetDiag{};
+    d.since = now;
+}
+} // namespace
+
 static s32 sceNetRecvfromImpl(OrbisNetId s, void* buf, u64 len, s32 flags, OrbisNetSockaddr* addr,
                               u32* paddrlen) {
     const auto msg = ToHostMsgFlags(flags);
@@ -2008,6 +2067,7 @@ static s32 sceNetRecvfromImpl(OrbisNetId s, void* buf, u64 len, s32 flags, Orbis
 s32 PS4_SYSV_ABI sceNetRecvfrom(OrbisNetId s, void* buf, u64 len, s32 flags, OrbisNetSockaddr* addr,
                                 u32* paddrlen) {
     const s32 r = sceNetRecvfromImpl(s, buf, len, flags, addr, paddrlen);
+    D1NetDiagNote(s, true, r);
     if (r > 0) {
         CountTraffic(s, false, r);
         if (addr != nullptr && paddrlen != nullptr) {
@@ -2306,6 +2366,7 @@ static s32 sceNetSendtoImpl(OrbisNetId s, const void* buf, u64 len, s32 flags,
 s32 PS4_SYSV_ABI sceNetSendto(OrbisNetId s, const void* buf, u64 len, s32 flags,
                               const OrbisNetSockaddr* addr, u32 addrlen) {
     const s32 r = sceNetSendtoImpl(s, buf, len, flags, addr, addrlen);
+    D1NetDiagNote(s, false, r);
     if (r > 0) {
         CountTraffic(s, true, r);
         NoteP2PPeer(s, true, addr, addrlen);

@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <limits>
+#include <optional>
 #include <xxhash.h>
 
 #include "common/assert.h"
@@ -39,6 +41,38 @@ static VAddr D1TraceAddr() {
 static bool D1Traced(VAddr addr) {
     static u32 n = 0;
     return D1TraceAddr() && addr == D1TraceAddr() && g_d1_dump_live.load() && ++n < 3000;
+}
+
+// D1_LUT_ONCE=1: the colour-grading LUT's 2D array is created at the volume's full layer count, so
+// the per-slice requests of a frame find it instead of growing it one layer at a time.
+static bool D1LutOnce() {
+    static const bool on = [] {
+        const char* v = std::getenv("D1_LUT_ONCE");
+        return v && v[0] == '1';
+    }();
+    return on;
+}
+
+// D1: counts LUT array expansions (and full-size creations with D1_LUT_ONCE) and logs them every
+// 10 s, so a run with the knob off can be compared with one that has it on.
+static void D1LutNote(bool expansion) {
+    using Clock = std::chrono::steady_clock;
+    static u32 expansions = 0;
+    static u32 once_creates = 0;
+    static Clock::time_point window = Clock::now();
+    if (expansion) {
+        ++expansions;
+    } else {
+        ++once_creates;
+    }
+    const auto now = Clock::now();
+    if (now - window >= std::chrono::seconds(10)) {
+        LOG_INFO(Render_Vulkan, "D1 LUT: {} expansions in 10 s ({} full-size creations)",
+                 expansions, once_creates);
+        expansions = 0;
+        once_creates = 0;
+        window = now;
+    }
 }
 
 // D1 diagnostics: D1_TRACE_WIDTH=<n> logs (at error level, past the lab filter), once per guest
@@ -711,6 +745,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                     FreeImage(cache_id);
                 }
             }
+            D1LutNote(true);
             image_id = ExpandImage(info, pred);
             Image& image = slot_images[image_id];
             image.tick_accessed_last = scheduler.CurrentTick();
@@ -767,6 +802,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         }
     }
 
+    std::optional<ImageInfo> lut_full_info;
     // D1 FORK-LOCAL CHANGE (D1_VOLUME_SLICES=3): a render target never writes into a 3D image
     // through a slice view. Destiny renders its 32^3 colour-grading LUT one slice per draw into
     // a 2D array (layers 0..z, view slice z) and then samples it as 3D; the 3D request copies the
@@ -782,6 +818,29 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         Image& candidate = slot_images[image_id];
         if (d1_volume_mode == 3 && candidate.info.props.is_volume &&
             desc.type == BindingType::RenderTarget && info.type != AmdGpu::ImageType::Color3D) {
+            // D1_LUT_ONCE=1: create the array at the volume's full depth. The frame's slice
+            // requests (layers 0..z) are then contained in it, so nothing is expanded and the
+            // one image keeps the slices rendered earlier in the frame.
+            if (D1LutOnce() && candidate.info.size.depth > info.resources.layers &&
+                candidate.info.size.width == info.size.width &&
+                candidate.info.size.height == info.size.height &&
+                candidate.info.pixel_format == info.pixel_format &&
+                candidate.info.resources.levels == info.resources.levels) {
+                auto full_info = info;
+                full_info.resources.layers = candidate.info.size.depth;
+                full_info.UpdateSize();
+                if (full_info.guest_size == candidate.info.guest_size) {
+                    static bool logged_once = false;
+                    if (!logged_once) {
+                        logged_once = true;
+                        LOG_INFO(Render_Vulkan,
+                                 "D1_LUT_ONCE: colour-grading LUT array created with {} layers",
+                                 full_info.resources.layers);
+                    }
+                    D1LutNote(false);
+                    lut_full_info = std::move(full_info);
+                }
+            }
             FreeImage(image_id);
             image_id = {};
         }
@@ -822,6 +881,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
             if (image_resolved.info.type == info.type &&
                 image_resolved.info.pixel_format == info.pixel_format &&
                 image_resolved.info.size == info.size) {
+                D1LutNote(true);
                 image_id = ExpandImage(info, image_id);
             } else if (volume_slices && slice_of_volume) {
                 // Keep the volume; the render target view writes its slices.
@@ -873,7 +933,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
     // Create and register a new image
     if (!image_id) {
-        image_id = slot_images.Insert(instance, runtime, slot_image_views, info);
+        image_id = slot_images.Insert(instance, runtime, slot_image_views,
+                                      lut_full_info ? *lut_full_info : info);
         RegisterImage(image_id);
         D1TraceWidth(info);
         if (D1Traced(info.guest_address)) {

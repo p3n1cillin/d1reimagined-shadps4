@@ -1960,12 +1960,12 @@ s32 PS4_SYSV_ABI sceNetRecv(OrbisNetId s, void* buf, u64 len, s32 flags) {
     return sceNetRecvfrom(s, buf, len, flags, nullptr, nullptr);
 }
 
-// D1_NET_DIAG=1: every 2 s, per socket, what the guest did with it - receive calls, bytes, calls that
-// found nothing, sends - and how many bytes the host holds unread for it. A client that stops calling
-// receive while it keeps sending shows as sends with no receives and a growing "waiting"; one that
-// calls but is handed nothing shows as empty receives with bytes waiting. (Run sense130, 2 Nov:
-// the client stopped reading the activity-host socket for 20 s in the Breach waves, kept sending,
-// and dropped the session.) Off by default; nothing changes without it.
+// D1_NET_DIAG=1: every 2 s, per socket, what the guest did with it - receive calls, bytes, calls
+// that found nothing, sends - and how many bytes the host holds unread for it. A client that stops
+// calling receive while it keeps sending shows as sends with no receives and a growing "waiting";
+// one that calls but is handed nothing shows as empty receives with bytes waiting. (Run sense130, 2
+// Nov: the client stopped reading the activity-host socket for 20 s in the Breach waves, kept
+// sending, and dropped the session.) Off by default; nothing changes without it.
 namespace {
 struct D1NetDiag {
     u64 recv_calls = 0, recv_bytes = 0, recv_empty = 0, send_calls = 0, send_bytes = 0;

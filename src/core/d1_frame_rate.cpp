@@ -34,9 +34,9 @@
 #include "common/memory_patcher.h"
 #include "core/cpu_patches.h"
 #include "core/d1_frame_rate.h"
+#include "core/d1_jump_timing.h"
 #include "core/d1_native_video.h"
 #include "core/d1_video.h"
-#include "core/d1_jump_timing.h"
 #include "core/d1_weapon_timing.h"
 
 namespace Core::D1FrameRate {

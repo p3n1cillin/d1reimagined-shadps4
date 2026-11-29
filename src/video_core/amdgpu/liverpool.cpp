@@ -296,11 +296,10 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
-
-// D1 diagnostics: with D1_TRACE_COVER=<n>, log (once per guest address) the command-buffer word that
-// sets the screen scissor's right edge (PA_SC_SCREEN_SCISSOR_BR, 0xA00D) to n or viewport 0's x
-// scale (PA_CL_VPORT_XSCALE, 0xA10F) to n/2: a CPU write watch on that address then names the game
-// code that computed it (d1reimagined-source notes/ps4-56578-resolution-2026-11-03.md).
+// D1 diagnostics: with D1_TRACE_COVER=<n>, log (once per guest address) the command-buffer word
+// that sets the screen scissor's right edge (PA_SC_SCREEN_SCISSOR_BR, 0xA00D) to n or viewport 0's
+// x scale (PA_CL_VPORT_XSCALE, 0xA10F) to n/2: a CPU write watch on that address then names the
+// game code that computed it (d1reimagined-source notes/ps4-56578-resolution-2026-11-03.md).
 static void D1TraceCoverPacket(u32 reg_addr, const u32* payload, u32 words) {
     static const u32 n = [] {
         const char* v = std::getenv("D1_TRACE_COVER");
@@ -315,7 +314,8 @@ static void D1TraceCoverPacket(u32 reg_addr, const u32* payload, u32 words) {
         const u32 reg = reg_addr + i;
         const u32 v = payload[i];
         const bool scissor = reg == 0xA00D && (v & 0xFFFF) == n;
-        const bool xscale = reg == 0xA10F && std::bit_cast<float>(v) == static_cast<float>(n) / 2.0f;
+        const bool xscale =
+            reg == 0xA10F && std::bit_cast<float>(v) == static_cast<float>(n) / 2.0f;
         if (!scissor && !xscale) {
             continue;
         }

@@ -53,10 +53,11 @@ static void D1TraceWidth(const ImageInfo& info) {
     if (w == 0 || info.size.width != w || !seen.insert(info.guest_address).second) {
         return;
     }
-    LOG_ERROR(Render_Vulkan, "D1 width {}: {:#x} type {} {}x{}x{} pitch {} format {} tiling {} L{} M{}",
-                w, info.guest_address, u32(info.type), info.size.width, info.size.height,
-                info.size.depth, info.pitch, u32(info.pixel_format), u32(info.tile_mode),
-                info.resources.layers, info.resources.levels);
+    LOG_ERROR(Render_Vulkan,
+              "D1 width {}: {:#x} type {} {}x{}x{} pitch {} format {} tiling {} L{} M{}", w,
+              info.guest_address, u32(info.type), info.size.width, info.size.height,
+              info.size.depth, info.pitch, u32(info.pixel_format), u32(info.tile_mode),
+              info.resources.layers, info.resources.levels);
 }
 
 static constexpr u32 MAX_IMAGES = std::numeric_limits<u16>::max();
@@ -837,7 +838,8 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                     }
                     if (!image_id && other.info.type == info.type &&
                         other.info.pixel_format == info.pixel_format &&
-                        other.info.size == info.size && other.info.resources.Contains(info.resources)) {
+                        other.info.size == info.size &&
+                        other.info.resources.Contains(info.resources)) {
                         image_id = other_id;
                     } else {
                         FreeImage(other_id);

@@ -79,6 +79,16 @@ on while no menu cursor is up and the game window has focus. Menus get the norma
 | `D1_MOUSE_SENS=x` | The menu cursor's speed (default 1, the engine's own rate), and the look's when `D1_MOUSE_LOOK_SENS` is unset. |
 | `D1_MOUSE_RAW=0` | The earlier look route, which re-centres the system cursor every frame. |
 
+One mouse count turns the camera by a fixed angle, the same at every frame rate:
+`StickSecondsPerCount` (0.00025 s of the game's own stick rate per count) times the sensitivity. The
+defaults (look 1, ADS multiplier 1) are the console's stick-rate scale and a starting point only:
+they are lab tuning, so set `D1_MOUSE_LOOK_SENS` and `D1_MOUSE_ADS_SENS` by feel (D2's PC feel is
+roughly an ADS multiplier of 0.6 to 0.8).
+
+Esc opens a menu, which brings the cursor up and leaves relative mode. Alt+Tab (any loss of focus)
+leaves it too, and the pad's slot is untouched. Clicking the window, or returning to gameplay with
+focus, turns relative mode back on at the next gameplay frame.
+
 **Aim assist.** The mouse gets no reticle friction or slowdown, as on Destiny 2's PC mouse. The game's
 console aim assist is part of its stick processing, which the mouse doesn't go through. Bullet
 magnetism belongs to each weapon in the game's own data and is unchanged. For the console's full
@@ -94,6 +104,16 @@ it player 1's slot. With `D1_PC_LAYOUT=1`, unplugging it leaves that slot connec
 keyboard, as at a start with no controller. `D1_PAD_KEEP_KEYBOARD=0` keeps upstream's disconnect,
 which the game shows as a disconnected controller, as on the console. `D1_PAD_KEEP_KEYBOARD=1` turns
 the keyboard fallback on without the layout.
+
+## The pad config must not double inputs
+
+With `D1_PC_LAYOUT=1` the emulator reads `d1-pc.ini` and ignores `default.ini` and the game's own
+input file, so a keyboard binding in those files can't double the layout. The lab's
+`tools/ps4_setup/shadps4-input-kbm.ini` is for the other route (`D1_KBM=1`) and leaves WASD, Space,
+Ins/End and PgUp/PgDn out so the engine's keyboard layer doesn't press them twice. For
+`D1_PC_LAYOUT=1` it should hold no keyboard binding of its own: only the controller section, plus the
+numpad face buttons and `options = enter` if the lab's boot needs them (`d1-pc.ini` already has
+the numpad and Enter as cross). `D1_KBM`, `D1_KBM_MAP` and `D1_PC_LAYOUT` must not be set together.
 
 ## The engine's own keyboard layer
 

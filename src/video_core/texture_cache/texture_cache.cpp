@@ -56,6 +56,14 @@ static bool D1LutOnce() {
 // D1: counts LUT array expansions (and full-size creations with D1_LUT_ONCE) and logs them every
 // 10 s, so a run with the knob off can be compared with one that has it on.
 static void D1LutNote(bool expansion) {
+    // Diagnostics only: with D1_LUT_ONCE or D1_DRAW_STATS (default builds stay silent).
+    static const bool enabled = D1LutOnce() || [] {
+        const char* v = std::getenv("D1_DRAW_STATS");
+        return v != nullptr && *v == '1';
+    }();
+    if (!enabled) {
+        return;
+    }
     using Clock = std::chrono::steady_clock;
     static u32 expansions = 0;
     static u32 once_creates = 0;

@@ -31,7 +31,8 @@ static vk::ImageType ConvertImageType(AmdGpu::ImageType type) noexcept {
 }
 
 // D1: each coercion warning below logs once per call site. Destiny's colour-grading LUT regrows one
-// layer per copy every frame (31 copies a frame); a synchronous log line per copy cost ~3 us a draw.
+// layer per copy every frame (31 copies a frame); a synchronous log line per copy cost ~3 us a
+// draw.
 #define D1_LOG_ONCE_WARNING(cls, ...)                                                              \
     do {                                                                                           \
         static bool d1_logged = false;                                                             \
@@ -56,16 +57,18 @@ static std::pair<u32, u32> SanitizeCopyLayers(const VideoCore::ImageInfo& src_in
         src_layers = 1;
     }
     if (vk_dst_type == vk::ImageType::e3D && dst_layers != 1) {
-        D1_LOG_ONCE_WARNING(Render_Vulkan, "Coercing copy 3D destination layers {} to 1.", dst_layers);
+        D1_LOG_ONCE_WARNING(Render_Vulkan, "Coercing copy 3D destination layers {} to 1.",
+                            dst_layers);
         dst_layers = 1;
     }
 
     // If the image type is equal, layer count must match. Take the minimum of both.
     if (vk_src_type == vk_dst_type) {
         if (src_layers != dst_layers) {
-            D1_LOG_ONCE_WARNING(Render_Vulkan,
-                        "Coercing copy source layers {} and destination layers {} to minimum.",
-                        src_layers, dst_layers);
+            D1_LOG_ONCE_WARNING(
+                Render_Vulkan,
+                "Coercing copy source layers {} and destination layers {} to minimum.", src_layers,
+                dst_layers);
             src_layers = dst_layers = std::min(src_layers, dst_layers);
         }
     } else {
@@ -73,15 +76,15 @@ static std::pair<u32, u32> SanitizeCopyLayers(const VideoCore::ImageInfo& src_in
         if (vk_src_type == vk::ImageType::e2D && vk_dst_type == vk::ImageType::e3D &&
             src_layers != depth) {
             D1_LOG_ONCE_WARNING(Render_Vulkan,
-                        "Coercing copy 2D source layers {} to 3D destination depth {}", src_layers,
-                        depth);
+                                "Coercing copy 2D source layers {} to 3D destination depth {}",
+                                src_layers, depth);
             src_layers = depth;
         }
         if (vk_src_type == vk::ImageType::e3D && vk_dst_type == vk::ImageType::e2D &&
             dst_layers != depth) {
             D1_LOG_ONCE_WARNING(Render_Vulkan,
-                        "Coercing copy 2D destination layers {} to 3D source depth {}", dst_layers,
-                        depth);
+                                "Coercing copy 2D destination layers {} to 3D source depth {}",
+                                dst_layers, depth);
             dst_layers = depth;
         }
     }

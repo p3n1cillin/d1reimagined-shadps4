@@ -420,24 +420,30 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
     }
 
     PrepareRenderState(pipeline);
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::RenderState);
     if (!BindResources(pipeline)) {
         return;
     }
     d1_timer.Mark(D1DrawPerf::Phase::Resources);
     const auto state = BeginRendering(pipeline);
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::BeginRendering);
 
     BindVertexBuffers(pipeline);
     if (is_indexed) {
         BindIndexBuffer(index_offset);
     }
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::VertexBuffers);
 
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::Barriers);
 
     pipeline->BindResources(set_writes, push_data);
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::Push);
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::DynamicState);
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
@@ -485,16 +491,19 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     }
 
     PrepareRenderState(pipeline);
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::RenderState);
     if (!BindResources(pipeline)) {
         return;
     }
     d1_timer.Mark(D1DrawPerf::Phase::Resources);
     const auto state = BeginRendering(pipeline);
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::BeginRendering);
 
     BindVertexBuffers(pipeline);
     if (is_indexed) {
         BindIndexBuffer(0, true);
     }
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::VertexBuffers);
 
     const auto size = stride * max_count;
     const auto [buffer, base] = buffer_cache.ObtainBuffer(arg_address + offset, size);
@@ -513,10 +522,13 @@ void Rasterizer::DrawIndirect(bool is_indexed, VAddr arg_address, u32 offset, u3
     if (needs_barrier) {
         runtime.FlushBarriers();
     }
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::Barriers);
 
     pipeline->BindResources(set_writes, push_data);
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::Push);
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
+    D1DrawPerf::SubMark(D1DrawPerf::Sub::DynamicState);
 
     const auto cmdbuf = scheduler.CommandBuffer();
     BindGraphicsPipeline(pipeline);
@@ -674,10 +686,12 @@ u64 Rasterizer::Flush() {
 }
 
 void Rasterizer::Finish() {
+    D1DrawPerf::SplitScope d1_split{D1DrawPerf::SplitCat::Finish};
     scheduler.Finish();
 }
 
 void Rasterizer::OnSubmit() {
+    D1DrawPerf::SplitScope d1_split{D1DrawPerf::SplitCat::OnSubmit};
     buffer_cache.TickFrame();
     texture_cache.ProcessDownloadImages();
     texture_cache.RunGarbageCollector();
@@ -685,6 +699,7 @@ void Rasterizer::OnSubmit() {
 }
 
 void Rasterizer::OnFence() {
+    D1DrawPerf::SplitScope d1_split{D1DrawPerf::SplitCat::Fence};
     texture_cache.ProcessDownloadImages();
 }
 
@@ -804,7 +819,9 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         set_writes.resize(set_writes.size() + stage->buffers.size() + stage->images.size() +
                           stage->samplers.size());
         BindBuffers(*stage, binding, push_data);
+        D1DrawPerf::SubMark(D1DrawPerf::Sub::Buffers);
         PrepareTextures(*stage, binding, num_images);
+        D1DrawPerf::SubMark(D1DrawPerf::Sub::Textures);
         uses_dma |= stage->uses_dma;
     }
     BindTextures(num_images);
@@ -1868,7 +1885,9 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
+    D1DrawPerf::FaultTimer d1_fault;
     buffer_cache.InvalidateMemory(addr, size, assume_locks);
+    d1_fault.BufferDone();
     texture_cache.InvalidateMemory(addr, size);
     return true;
 }

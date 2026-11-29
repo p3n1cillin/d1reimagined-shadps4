@@ -97,7 +97,7 @@ All are off unless set. None of them changes behaviour that upstream games rely 
 | `D1_SCREENSHOT_TOAST=0` | Screenshots are saved and logged without the "Saved screenshot" notification, and written off the draw scheduler (lab runs take one every few seconds). Unset, nothing changes. |
 | `D1_DRAW_FAST=0` | Restores upstream's draw path. By default (on), a graphics pipeline, vertex input layout, vertex buffer or index buffer bind that repeats what the current Vulkan command buffer already has is not recorded again, the graphics pipeline lookup compares the key with the last one before hashing it, and the scheduler doesn't query the GPU timeline before a draw when no deferred operation can be due. Each is exact by the Vulkan rules (the remembered state is forgotten on every new command buffer and after the blit helper binds its own pipelines); see "Measuring the draw path". |
 | `D1_GPU_WAIT_YIELD=1` | Experimental, off by default. A guest wait on the GPU command processor (WAIT_REG_MEM, a memory semaphore, a rewind, the CE/DE counters) that has spun 256 times yields the thread's time slice on each further spin, so a long wait leaves the core to the game's threads. It may also delay noticing the wait's end, so check it with `D1_DRAW_STATS` ("guest wait spins") and the frame rate before using it. |
-| `D1_DRAW_STATS=1` | Logs the draw path's CPU cost once a second (see "Measuring the draw path"). Its timers add about 0.1 us to each draw, so compare runs with the same setting. |
+| `D1_DRAW_STATS=1` | Logs the draw path's CPU cost once a second (see "Measuring the draw path"), then three more lines: `D1 frame split` (where the GPU command thread's wall time goes: idle, guest waits, draws, submits, fences, finish), `D1 draw phases` (the resources and record phases split into sub-phases) and `D1 guest faults` (`InvalidateMemory` on the thread that faults), and every 5 s `D1 threads` (CPU use of the busiest process threads; Windows only). Its timers add about 0.1 us to each draw plus about 0.3 us for the sub-phase marks, so compare runs with the same setting. |
 | `D1_PC_LAYOUT=1` | The PC keyboard-and-mouse layout ([PC-CONTROLS.md](PC-CONTROLS.md)): Destiny 2's PC keys where D1 has the action, pressing the pad buttons the game reads (`user/input_config/d1-pc.ini`, written on first use, remappable, F8 reloads), plus `D1_MOUSE_CURSOR`, `D1_MOUSE_BUTTONS` and `D1_MOUSE_LOOK`, Esc (back in menus, the character screen in play) and `D1_PAD_KEEP_KEYBOARD`. |
 | `D1_PAD_KEEP_KEYBOARD=1` | When player 1's controller is unplugged, its slot stays connected and driven by the keyboard, as at a start with no controller, instead of disconnecting. Default with `D1_PC_LAYOUT=1`; `0` keeps upstream's disconnect. |
 | `D1_AUDIO_SYNC=1` | Audio output paced by the host device, as the console's hardware paces `sceAudioOutOutput`, instead of a wall-clock schedule: the stream holds about two game buffers (43 ms), so the clocks can't drift into a cleared backlog (a drop) or an empty queue (crackle), and the backlog limit counts the downmixed stream's own bytes (upstream compared 8-channel bytes with the stereo stream, allowing up to 341 ms of audio lag for Destiny). |
@@ -152,6 +152,27 @@ with 3500 command buffers/s; 2.81 us a call (pipeline 0.92, resources 1.20, reco
   unsatisfied, each a spin of the GPU thread.
 - **Skipped binds** and **pipeline memo** say how often `D1_DRAW_FAST` found the state already
   bound (0% with `D1_DRAW_FAST=0`).
+
+### Telling guest-bound, GPU-thread-bound and draw-bound apart
+
+The extra lines are shares of wall time on the GPU command thread unless said otherwise:
+
+- `D1 frame split`: **idle** is the thread asleep waiting for work (`wakes`, and `depth avg`, the
+  submits queued at a wake); **guest-wait** is resumes that only re-tested a wait that was already
+  spinning (`regmem`, `sema`, `rewind`, `cede` for the CE/DE counter diff, `ceonce`), plus
+  `volabel`, the sleep in a video-out label wait; **draw** excludes the submits inside it;
+  **submit** is `Scheduler::SubmitExecution` with the mean wait for and hold of the submit mutex and
+  the rate; **fence/onsubmit** is `OnFence` (downloads) and the end-of-batch work; **finish** is
+  a `Scheduler::Finish` (a CPU wait for the GPU) and its rate; **other** is the rest of the time
+  inside resumed tasks (PM4 parsing, register writes, memory copies); **loop** is outside any task
+  (queue handling, locks). The presenter's wait for and hold of the same mutex follow.
+- `D1 draw phases`: mean us a draw per sub-phase (dispatches excluded). The barrier flush is its
+  own entry; `renderstate` is `PrepareRenderState`, `bindtextures` also holds the tail of
+  `BindResources`, `draw` also holds the pipeline bind and the occlusion query.
+- `D1 guest faults`: calls and time of `InvalidateMemory`, which a guest write fault runs on the
+  faulting thread; the texture cache part includes its lock wait.
+- `D1 threads`: CPU as a share of one core per thread (`name/tid`); a game thread near 100% is
+  pegged.
 
 ### What D1_DRAW_FAST saves, and the A/B in the game
 

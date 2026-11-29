@@ -196,7 +196,10 @@ void Scheduler::EndSession() {
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
+    D1DrawPerf::SplitScope d1_split{D1DrawPerf::SplitCat::Submit};
+    D1DrawPerf::LockTimer d1_lock{D1DrawPerf::LockSite::Submit};
     std::scoped_lock lk{submit_mutex};
+    d1_lock.Locked();
     const u64 signal_value = work_semaphore.NextTick();
 
 #if TRACY_GPU_ENABLED

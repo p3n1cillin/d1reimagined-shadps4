@@ -70,9 +70,23 @@ uintptr_t Pointer(u64 vaddr) {
     return static_cast<uintptr_t>(Read<u64>(MemoryPatcher::g_eboot_address + vaddr));
 }
 
+// D1_OUTER_CADENCE_FOLLOW=1: the 60 Hz client patch points the present deadline (0x594A3B) at the
+// cadence table's +0x28, which stays 16,683 us, so any rate above 60 is held to 60 fps. Following
+// the rate there (as +0x08 does) lifts that cap with the 60 Hz patch booted. Default off.
+bool FollowOuterCadence() {
+    static const bool on = [] {
+        const char* e = std::getenv("D1_OUTER_CADENCE_FOLLOW");
+        return e != nullptr && *e != '\0' && *e != '0';
+    }();
+    return on;
+}
+
 void Apply(uintptr_t table, uintptr_t clock, u32 rate) {
     Write<u32>(clock + 0x04, rate);
     Write<u64>(table + 0x08, static_cast<u64>(1001000.0 / rate + 0.5));
+    if (FollowOuterCadence()) {
+        Write<u64>(table + 0x28, static_cast<u64>(1001000.0 / rate + 0.5));
+    }
     Write<u64>(table + 0x38, rate);
     Write<u64>(table + 0x40, static_cast<u64>(1000000.0 / rate + 0.5));
     Write<float>(clock + 0x08, 1.0f / static_cast<float>(rate));

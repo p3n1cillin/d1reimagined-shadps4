@@ -12,8 +12,10 @@
 #include <unordered_map>
 #include <vector>
 
-#include <tlhelp32.h>
 #include <windows.h>
+// tlhelp32.h needs windows.h first; the blank line stops clang-format from re-sorting them.
+
+#include <tlhelp32.h>
 
 #include <fmt/format.h>
 

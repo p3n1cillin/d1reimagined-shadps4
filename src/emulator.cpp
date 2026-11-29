@@ -16,6 +16,7 @@
 #include "common/logging/log.h"
 #include "common/string_util.h"
 #include "common/thread.h"
+#include "core/d1_qol.h"
 #include "core/emulator_settings.h"
 #include "core/ipc/ipc.h"
 #ifdef ENABLE_DISCORD_RPC
@@ -445,6 +446,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     }
 
     EmulatorSettings.Load(id);
+    Core::D1Qol::ApplySettings(); // D1
     // Switch to configured log
     Common::Log::Switch((!id.empty() && EmulatorSettings.IsLogSeparate()) ? id + ".log"
                                                                           : "shad_log.txt",

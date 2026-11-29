@@ -5,6 +5,7 @@
 #include "common/debug.h"
 #include "common/thread.h"
 #include "core/d1_frame_rate.h"
+#include "core/d1_qol.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/kernel/time.h"
@@ -241,6 +242,7 @@ void VideoOutDriver::Flip(const Request& req) {
     // Present the frame.
     presenter->Present(req.frame);
     Core::D1FrameRate::NoteFlip();
+    Core::D1Qol::NoteFrame(); // D1
 
     // Update flip status.
     auto* port = req.port;

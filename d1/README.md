@@ -104,6 +104,21 @@ All are off unless set. None of them changes behaviour that upstream games rely 
 | `D1_CLEAN_EXIT=0` | Default for CUSA00219 (`1` forces it for others): an unhandled guest exception, including the game's own fatal-error ud2 (logged as such), ends the process with the exception code after the log is flushed, instead of passing it to Windows error reporting. |
 | `D1_HITCH_HALT=0` | The game's hitch detector (thread BLOCK_DETECT, 0x92A3D0) halts it with RELEASE_VHALT when a watched job stalls past its limit. That never happens on a console, but on a loaded PC it can. With `0` it takes its report-only branch instead and the game carries on with its own recovery (cine-live10: a 53 s stall under disk load, then the halt during the repair). `1` only logs each stall. Unset: no detour, the game halts as on the console. |
 
+## PC display options
+
+All are off or unset unless a variable is set; unset keeps upstream's setting from the config. A set variable overrides the config at start-up (it is applied to the game-specific layer of upstream's own setting, `src/core/d1_qol.cpp`).
+
+| Variable | Default | Effect |
+|---|---|---|
+| `D1_FULLSCREEN=off\|borderless\|exclusive` | unset (upstream's `full_screen` / `full_screen_mode`) | Starts windowed, borderless fullscreen (`Fullscreen (Borderless)`) or exclusive fullscreen (`Fullscreen`). Upstream's fullscreen hotkey (`hotkey_fullscreen`, F11 by default, rebindable in the input config) switches between windowed and the chosen mode; this fork adds no second hotkey. |
+| `D1_FSR=0\|1` | unset (`fsr_enabled`) | FSR 1 upscaling in the presenter off or on. |
+| `D1_RCAS=0\|1` | unset (`rcas_enabled`) | RCAS sharpening off or on. |
+| `D1_RCAS_STRENGTH=F` | unset (`rcas_attenuation`, 0.25) | Sets `rcas_attenuation` (0.0 to 3.0, as upstream's slider). It is an attenuation: 0.0 is the sharpest, larger is softer. |
+| `D1_OVERLAY=0\|1` | unset (`show_fps_counter`) | `1` shows upstream's fps counter and adds a frame-time line (average and 95th percentile over the last second, from present timestamps). It logs one `D1_OVERLAY:` line every 5 s. |
+| `D1_FOCUS_MUTE=1` | off | Mutes the game's audio output while the window is unfocused and restores it on focus. The game keeps running (not paused), so its hitch detector does not fire. |
+| `D1_FPS=display` | unset | Uses the display's refresh rate (SDL's current display mode, rounded, clamped to 30..240, 60 when unknown) as the `D1_FPS` preset, logged as `D1_FPS=display:`. `D1_FPS=0` still means uncapped. |
+| `D1_PRESENT_MODE=mailbox\|fifo\|immediate` | unset (`present_mode`, Mailbox) | The swapchain's present mode. `fifo` is for variable-refresh (G-Sync / FreeSync) displays and for v-sync. |
+
 ## Measuring the draw path
 
 Destiny is draw-heavy. Bungie's renderer talks (Tatarchuk, GDC 2015 and 2017; SIGGRAPH 2013 and 2014;

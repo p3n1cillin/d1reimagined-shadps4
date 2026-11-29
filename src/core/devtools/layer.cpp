@@ -9,6 +9,7 @@
 #include "SDL3/SDL_log.h"
 #include "common/singleton.h"
 #include "common/types.h"
+#include "core/d1_qol.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/emulator_state.h"
@@ -289,6 +290,9 @@ void L::DrawSimple() {
     }
     Text("%d FPS (%.1f ms)", static_cast<int>(std::round(frameRate)), 1000.0f / frameRate);
     PopStyleColor();
+    if (const auto d1_line = ::Core::D1Qol::FrameTimeText(); !d1_line.empty()) { // D1
+        TextUnformatted(d1_line.c_str());
+    }
 }
 
 static void LoadSettings(const char* line) {

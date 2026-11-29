@@ -16,6 +16,7 @@
 #include "common/logging/formatter.h"
 #include "common/scope_exit.h"
 #include "core/d1_native_mouse.h"
+#include "core/d1_qol.h"
 #include "core/d1_video.h"
 #include "core/debug_state.h"
 #include "core/devtools/layer.h"
@@ -148,6 +149,7 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
         LOG_ERROR(Frontend, "Error getting display mode: {}", SDL_GetError());
         error = true;
     }
+    Core::D1Qol::ResolveDisplayFps(displayMode != nullptr ? displayMode->refresh_rate : 0.0f); // D1
     if (!error) {
         SDL_SetWindowFullscreenMode(
             window, EmulatorSettings.GetFullScreenMode() == "Fullscreen" ? displayMode : NULL);
@@ -213,6 +215,9 @@ void WindowSDL::WaitEvent() {
 
     if (event.type == SDL_EVENT_MOUSE_MOTION) {
         Core::D1NativeMouse::OnHostMouseMotion(event.motion.xrel, event.motion.yrel); // D1
+    }
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        Core::D1Qol::SetFocus(event.type == SDL_EVENT_WINDOW_FOCUS_GAINED); // D1
     }
     const bool d1_video = Core::D1Video::IsEnabled();
     if (d1_video) {

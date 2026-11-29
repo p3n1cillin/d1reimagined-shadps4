@@ -15,6 +15,7 @@
 #include <SDL3/SDL_hints.h>
 
 #include "common/logging/log.h"
+#include "core/d1_qol.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/audio/audioout.h"
 #include "core/libraries/audio/audioout_backend.h"
@@ -181,7 +182,7 @@ public:
         game_gain.store(max_channel_gain, std::memory_order_release);
 
         const float slider_gain = EmulatorSettings.GetVolumeSlider() * 0.01f; // Faster than /100.0f
-        const float total_gain = max_channel_gain * slider_gain;
+        const float total_gain = max_channel_gain * slider_gain * ::Core::D1Qol::AudioGain(); // D1
 
         const float current = current_gain.load(std::memory_order_acquire);
         if (std::abs(total_gain - current) < VOLUME_EPSILON) {
@@ -282,8 +283,9 @@ private:
 
         last_volume_check_time = current_time;
 
-        const float config_volume =
-            EmulatorSettings.GetVolumeSlider() * 0.01f * game_gain.load(std::memory_order_acquire);
+        const float config_volume = EmulatorSettings.GetVolumeSlider() * 0.01f *
+                                    game_gain.load(std::memory_order_acquire) *
+                                    ::Core::D1Qol::AudioGain(); // D1
         const float stored_gain = current_gain.load(std::memory_order_acquire);
 
         // Only update if the difference is significant

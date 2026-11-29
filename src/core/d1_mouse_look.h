@@ -33,6 +33,11 @@ inline LookAdd LookRates(float dx, float dy, float dt, float sensitivity, bool i
     return {-dx * gain, (invert_y ? -dy : dy) * gain};
 }
 
+/// The look sensitivity for a frame: the hip rate, times the ADS multiplier while aim is held.
+inline float EffectiveSensitivity(float hip, float ads_multiplier, bool aiming) {
+    return aiming ? hip * ads_multiplier : hip;
+}
+
 /// Raw mouse counts from the window's event thread, taken by the game thread once a frame.
 class MotionAccumulator {
 public:

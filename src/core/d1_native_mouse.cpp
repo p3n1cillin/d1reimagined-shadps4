@@ -293,7 +293,8 @@ void PS4_SYSV_ABI MouseLookRaw(D1DetourRegisters* regs, u64) {
         return; // an idle mouse leaves the stick's look alone
     }
     const auto* aim = reinterpret_cast<const u8*>(regs->r13); // control 0: L2, aim
-    const float sensitivity = g_look_sensitivity * (aim[2] != 0 ? g_ads_sensitivity : 1.0f);
+    const float sensitivity =
+        EffectiveSensitivity(g_look_sensitivity, g_ads_sensitivity, aim[2] != 0);
     const LookAdd add = LookRates(dx, dy, dt, sensitivity, g_invert_y);
     const float yaw = LoadFloat(regs->r13 + LookYawRate) + add.yaw;
     const float pitch = LoadFloat(regs->r13 + LookPitchRate) + add.pitch;

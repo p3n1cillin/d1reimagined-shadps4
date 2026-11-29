@@ -51,4 +51,7 @@ int main() {
         Near(LookRates(1e9f, 0, 1.0f, 1.0f, false).yaw, -MaxCountsPerLook * StickSecondsPerCount));
     assert(Near(LookRates(4000, 0, 1.0f / 30, 1.0f, false).yaw * (1.0f / 30),
                 -4000 * StickSecondsPerCount));
+    // ADS multiplies the hip sensitivity only while aim is held.
+    assert(Near(EffectiveSensitivity(1.5f, 0.5f, false), 1.5f));
+    assert(Near(EffectiveSensitivity(1.5f, 0.5f, true), 0.75f));
 }

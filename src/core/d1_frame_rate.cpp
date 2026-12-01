@@ -235,6 +235,275 @@ void Hold() {
     }
 }
 
+// D1 (Platinum Banner): D1_FPS_FAST_GUARD=1, a quicker guard for a fixed D1_FPS setting.
+// While the engine takes fewer ticks than the held rate, game time runs slow (ticks taken / rate):
+// slow motion. Hold() above looks once a second, waits for two slow seconds, and raises the rate
+// again by a fifth every 30 s, so a fight that the PC ran at 40 ticks a second was played in slow
+// motion for seconds at each step down from 120, and one stall left the rate low for minutes.
+// This guard samples four times a second over a sliding second:
+//   * two slow samples in a row (about half a second) lower the rate straight to 96% of what the
+//     engine achieved in the last half second, so game time is real time again;
+//   * a stall (under 10 ticks a second) is not a measure of what the PC can hold and lowers
+//   nothing;
+//   * after 8 s at real time the rate is raised by an eighth, up to the setting; a rate that ran
+//     slow is not tried again for a minute (the raise stops 5 below it).
+// D1_FPS_FLOOR=N (10..60, default 30) is the lowest rate it holds: below it the game slows down
+// instead. Uncapped (D1_FPS=0) keeps Hold().
+void HoldFast() {
+    u32 floor_rate = Floor;
+    if (const char* f = std::getenv("D1_FPS_FLOOR"); f != nullptr && *f != '\0') {
+        floor_rate = static_cast<u32>(std::clamp(std::atoi(f), 10, 60));
+    }
+    int setting = g_setting.load();
+    u32 target = static_cast<u32>(setting);
+    uintptr_t table = 0, clock = 0;
+    while (table == 0 || clock == 0 || Read<u64>(table + 0x38) == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        table = Pointer(CadencePtr);
+        clock = Pointer(ClockPtr);
+    }
+    u32 rate = std::max(target, floor_rate);
+    Apply(table, clock, rate);
+    LOG_INFO(Lib_VideoOut, "D1_FPS: holding {} (setting {}, fast guard, floor {})", rate, setting,
+             floor_rate);
+    using Clock = std::chrono::steady_clock;
+    struct Sample {
+        Clock::time_point at;
+        u32 ticks;
+    };
+    std::array<Sample, 5> ring; // the last second, a quarter apart; ring[4] is the newest
+    const auto restart = [&](Clock::time_point now) { ring.fill({now, Read<u32>(clock + 0x0C)}); };
+    restart(Clock::now());
+    u32 ceiling = target + 1;
+    auto ceiling_set = Clock::now();
+    auto real_since = Clock::now();
+    int slow = 0;
+    double ran_s = 0.0, behind_s = 0.0;
+    auto report_at = Clock::now();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        table = Pointer(CadencePtr);
+        clock = Pointer(ClockPtr);
+        if (table == 0 || clock == 0) {
+            continue;
+        }
+        const auto now = Clock::now();
+        if (const int requested = g_setting.load(); requested != setting) {
+            if (requested == 0) {
+                LOG_INFO(Lib_VideoOut,
+                         "D1_FPS: live setting uncapped; the standard guard takes over");
+                Hold();
+                return;
+            }
+            setting = requested;
+            target = static_cast<u32>(setting);
+            rate = std::max(target, floor_rate);
+            ceiling = target + 1;
+            ceiling_set = real_since = now;
+            slow = 0;
+            Apply(table, clock, rate);
+            restart(now);
+            LOG_INFO(Lib_VideoOut, "D1_FPS: live setting {} (holding {})", setting, rate);
+            continue;
+        }
+        // A loading transition may set the clock up again: put the rate back.
+        if (Read<u64>(table + 0x38) != rate ||
+            Read<u64>(table + 0x40) != static_cast<u64>(1000000.0 / rate + 0.5) ||
+            Read<u32>(clock + 0x04) != rate ||
+            Read<float>(clock + 0x08) != 1.0f / static_cast<float>(rate)) {
+            Apply(table, clock, rate);
+            restart(now);
+            real_since = now;
+            continue;
+        }
+        std::rotate(ring.begin(), ring.begin() + 1, ring.end());
+        ring[4] = {now, Read<u32>(clock + 0x0C)};
+        // Bookkeeping for the log: how far game time fell behind real time while the clock ran.
+        if (const double step = std::chrono::duration<double>(now - ring[3].at).count();
+            step > 0.0 && step < 1.0 && ring[4].ticks != ring[3].ticks) {
+            const double game_step = (ring[4].ticks - ring[3].ticks) / static_cast<double>(rate);
+            ran_s += step;
+            behind_s += std::max(0.0, step - game_step);
+        }
+        if (now - report_at >= std::chrono::seconds(30)) {
+            if (ran_s > 1.0) {
+                LOG_INFO(Lib_VideoOut,
+                         "D1_FPS: in {:.0f} s of play game time fell {:.2f} s behind; holding {}",
+                         ran_s, behind_s, rate);
+            }
+            ran_s = behind_s = 0.0;
+            report_at = now;
+        }
+        const double long_s = std::chrono::duration<double>(now - ring[0].at).count();
+        const double short_s = std::chrono::duration<double>(now - ring[2].at).count();
+        if (long_s < 0.9 || short_s < 0.4) {
+            continue; // the window is still filling after a change
+        }
+        const double achieved = (ring[4].ticks - ring[0].ticks) / long_s;
+        const double recent = (ring[4].ticks - ring[2].ticks) / short_s;
+        // The clock stands still in loading and menus: judge only while it runs.
+        if (achieved < 1.0) {
+            real_since = now;
+            slow = 0;
+            continue;
+        }
+        if (achieved < 0.97 * rate && recent < 0.97 * rate) {
+            real_since = now;
+            if (++slow >= 2 && rate > floor_rate) {
+                slow = 0;
+                if (recent < 10.0) {
+                    continue; // a stall, not a level the PC holds
+                }
+                const u32 lower = std::max<u32>(floor_rate, static_cast<u32>(recent * 0.96));
+                if (lower < rate) {
+                    LOG_INFO(Lib_VideoOut, "D1_FPS: {} ran at {:.0f} ticks/s; holding {}", rate,
+                             recent, lower);
+                    ceiling = std::min(ceiling, rate);
+                    ceiling_set = now;
+                    rate = lower;
+                    Apply(table, clock, rate);
+                    restart(now);
+                }
+            }
+            continue;
+        }
+        slow = 0;
+        if (now - ceiling_set > std::chrono::seconds(60)) {
+            ceiling = target + 1;
+        }
+        const u32 top = std::min(target, ceiling > floor_rate + 5 ? ceiling - 5 : floor_rate);
+        if (rate < top && now - real_since >= std::chrono::seconds(8)) {
+            const u32 higher = std::min<u32>(top, rate + std::max<u32>(4, rate / 8));
+            LOG_INFO(Lib_VideoOut, "D1_FPS: real time at {}; trying {}", rate, higher);
+            rate = higher;
+            Apply(table, clock, rate);
+            restart(now);
+            real_since = now;
+        }
+    }
+}
+
+// D1 (Platinum Banner): D1_FPS_FAST_GUARD=2, real time without lowering the frame rate.
+// Seen on the owner's PC (2026-11-29): in busy scenes the engine takes 10-15% fewer ticks than
+// whatever rate is held (50 ran at 38, 36 at 32, 30 at 28, 26 at 22, 21 at 18). The shortfall
+// follows the rate down, as stalls would cause, not a ceiling the PC cannot pass, so a guard that
+// lowers the rate to what was achieved never catches it: both guards above walked the game down
+// to their floor (20 frames a second here) while it still ran slow.
+// This guard leaves the pacing alone: the cadence table keeps the setting, so the engine keeps
+// trying for it. What follows the engine is the clock: the tick length (clock + 0x08) and the
+// ticks a second (clock + 0x04) are set from the ticks actually taken in the last second, so the
+// ticks taken times their length is one second of game time per second.
+// D1_FPS_FLOOR=N (10..60, default 30) bounds the tick length: under N ticks a second the game
+// slows down instead of taking longer steps.
+void HoldFollow() {
+    u32 floor_rate = Floor;
+    if (const char* f = std::getenv("D1_FPS_FLOOR"); f != nullptr && *f != '\0') {
+        floor_rate = static_cast<u32>(std::clamp(std::atoi(f), 10, 60));
+    }
+    int setting = g_setting.load();
+    uintptr_t table = 0, clock = 0;
+    while (table == 0 || clock == 0 || Read<u64>(table + 0x38) == 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        table = Pointer(CadencePtr);
+        clock = Pointer(ClockPtr);
+    }
+    u32 cadence = std::max(static_cast<u32>(setting), floor_rate);
+    u32 clock_rate = cadence;
+    Apply(table, clock, cadence);
+    LOG_INFO(Lib_VideoOut, "D1_FPS: pacing {} (setting {}, the clock follows the engine, floor {})",
+             cadence, setting, floor_rate);
+    using Clock = std::chrono::steady_clock;
+    struct Sample {
+        Clock::time_point at;
+        u32 ticks;
+    };
+    std::array<Sample, 5> ring; // the last second, a quarter apart; ring[4] is the newest
+    const auto restart = [&](Clock::time_point now) { ring.fill({now, Read<u32>(clock + 0x0C)}); };
+    const auto set_clock = [&](u32 n) {
+        clock_rate = n;
+        Write<u32>(clock + 0x04, n);
+        Write<float>(clock + 0x08, 1.0f / static_cast<float>(n));
+    };
+    restart(Clock::now());
+    double ran_s = 0.0, behind_s = 0.0;
+    u32 lowest = cadence;
+    auto report_at = Clock::now();
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        table = Pointer(CadencePtr);
+        clock = Pointer(ClockPtr);
+        if (table == 0 || clock == 0) {
+            continue;
+        }
+        const auto now = Clock::now();
+        if (const int requested = g_setting.load(); requested != setting) {
+            if (requested == 0) {
+                LOG_INFO(Lib_VideoOut,
+                         "D1_FPS: live setting uncapped; the standard guard takes over");
+                Hold();
+                return;
+            }
+            setting = requested;
+            cadence = std::max(static_cast<u32>(setting), floor_rate);
+            Apply(table, clock, cadence);
+            clock_rate = lowest = cadence;
+            restart(now);
+            LOG_INFO(Lib_VideoOut, "D1_FPS: live setting {} (pacing {})", setting, cadence);
+            continue;
+        }
+        // A loading transition may set the pacing or the clock up again: put both back.
+        if (Read<u64>(table + 0x38) != cadence ||
+            Read<u64>(table + 0x40) != static_cast<u64>(1000000.0 / cadence + 0.5) ||
+            Read<u32>(clock + 0x04) != clock_rate) {
+            Apply(table, clock, cadence);
+            clock_rate = cadence;
+            restart(now);
+            continue;
+        }
+        std::rotate(ring.begin(), ring.begin() + 1, ring.end());
+        ring[4] = {now, Read<u32>(clock + 0x0C)};
+        if (const double step = std::chrono::duration<double>(now - ring[3].at).count();
+            step > 0.0 && step < 1.0 && ring[4].ticks > ring[3].ticks &&
+            ring[4].ticks - ring[3].ticks < 1000) { // the counter restarts with a new activity
+            const double game_step =
+                (ring[4].ticks - ring[3].ticks) / static_cast<double>(clock_rate);
+            ran_s += step;
+            behind_s += step - game_step; // negative while the clock runs ahead
+        }
+        if (now - report_at >= std::chrono::seconds(30)) {
+            if (ran_s > 1.0) {
+                LOG_INFO(Lib_VideoOut,
+                         "D1_FPS: in {:.0f} s of play game time was {:+.2f} s from real time; "
+                         "pacing {}, clock {} (lowest {})",
+                         ran_s, -behind_s, cadence, clock_rate, lowest);
+            }
+            ran_s = behind_s = 0.0;
+            lowest = clock_rate;
+            report_at = now;
+        }
+        const double long_s = std::chrono::duration<double>(now - ring[0].at).count();
+        if (long_s < 0.9) {
+            continue; // the window is still filling
+        }
+        if (ring[4].ticks < ring[0].ticks) {
+            restart(now); // the counter restarted
+            continue;
+        }
+        const double achieved = (ring[4].ticks - ring[0].ticks) / long_s;
+        u32 want = cadence;
+        // The clock stands still in loading and menus: follow only while it runs.
+        if (achieved >= 1.0 && achieved < 0.97 * cadence) {
+            want = std::clamp(static_cast<u32>(achieved + 0.5), floor_rate, cadence);
+        }
+        // Two ticks of slack, so the clock does not change on every sample's rounding.
+        if (want != clock_rate &&
+            (want == cadence || want + 2 <= clock_rate || want >= clock_rate + 2)) {
+            set_clock(want);
+            lowest = std::min(lowest, want);
+        }
+    }
+}
+
 // The jump's hold boost (0x6F58A0, d1reimagined-source notes/ps4-56578-frame-rate-2026-11-02.md):
 // while jump is held, each tick adds curve(t) to the vertical velocity, t = ticks held / 15, the
 // ticks held counted up to 15 (0x6F4605). A fresh press also arms a 10-tick buffer (0x6F3C9F). All
@@ -473,7 +742,15 @@ void Install() {
         }
     }
     if (g_setting.load() >= 0) {
-        std::thread(Hold).detach();
+        // D1 (Platinum Banner): the quicker guard for a fixed setting (see HoldFast).
+        const char* fast = std::getenv("D1_FPS_FAST_GUARD");
+        if (fast != nullptr && fast[0] == '2' && g_setting.load() > 0) {
+            std::thread(HoldFollow).detach();
+        } else if (fast != nullptr && fast[0] == '1' && g_setting.load() > 0) {
+            std::thread(HoldFast).detach();
+        } else {
+            std::thread(Hold).detach();
+        }
     }
 }
 

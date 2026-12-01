@@ -1,8 +1,10 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <fmt/format.h>
 #include "common/arch.h"
 #include "common/assert.h"
@@ -145,6 +147,47 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
         return EXCEPTION_CONTINUE_EXECUTION;
     }
 
+    // D1 (Platinum Banner): a fault no emulator handler took goes to the title's own handler
+    // (Destiny writes a crash folder and ends itself), and the original fault was then never
+    // logged. Log it first: where the guest was, what it touched, and its frame chain.
+    if (guest_info._si_signo != 0 && g_curthread != nullptr && pExp != nullptr &&
+        pExp->ContextRecord != nullptr) {
+        static std::atomic<int> d1_logged{0};
+        if (d1_logged.fetch_add(1) < 4) {
+            const auto* c = pExp->ContextRecord;
+            const u64 base = MemoryPatcher::g_eboot_address;
+            const auto where = [base](u64 a) {
+                return (a >= base && a < base + 0x1A00000) ? fmt::format("eboot+{:#x}", a - base)
+                                                           : fmt::format("{:#x}", a);
+            };
+            std::string chain;
+            u64 frame = c->Rbp;
+            for (int i = 0; i < 10; ++i) {
+                MEMORY_BASIC_INFORMATION m{};
+                if (frame < 0x10000 ||
+                    VirtualQuery(reinterpret_cast<void*>(frame), &m, sizeof m) != sizeof m ||
+                    m.State != MEM_COMMIT) {
+                    break;
+                }
+                const u64 ret = reinterpret_cast<const u64*>(frame)[1];
+                chain += " | " + where(ret);
+                if (ret == 0) {
+                    break;
+                }
+                frame = reinterpret_cast<const u64*>(frame)[0];
+            }
+            const u64 touched = code == EXCEPTION_ACCESS_VIOLATION
+                                    ? pExp->ExceptionRecord->ExceptionInformation[1]
+                                    : 0;
+            LOG_CRITICAL(
+                Debug,
+                "D1: guest fault {:#x} at {} (touched {:#x}) rax={:#x} rbx={:#x} rcx={:#x} "
+                "rdx={:#x} rsi={:#x} rdi={:#x} rsp={:#x}; passed to the title's handler. "
+                "Frames:{}",
+                code, where(c->Rip), touched, c->Rax, c->Rbx, c->Rcx, c->Rdx, c->Rsi, c->Rdi,
+                c->Rsp, chain);
+        }
+    }
     if (guest_info._si_signo != 0) {
         if (g_curthread &&
             g_curthread->DispatchSignal(guest_info._si_signo, &guest_info, &guest_context)) {

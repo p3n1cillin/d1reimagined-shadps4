@@ -28,6 +28,7 @@
 #include "imgui/friends_layer.h"
 #include "imgui/renderer/imgui_core.h"
 #include "input/controller.h"
+#include "input/d1_pc_layout.h"
 #include "input/input_handler.h"
 #include "input/input_mouse.h"
 #include "sdl_window.h"
@@ -205,6 +206,38 @@ void WindowSDL::SetIcon(std::span<const u8> png_data) {
     SetWindowIcon(window, std::vector<u8>(png_data.begin(), png_data.end()));
 }
 
+// D1 (Platinum Banner): with the PC layout, an overlay that only shows things (the frame-rate
+// counter, a notice) must not take the game's input. ImGui reports that it wants the keyboard
+// while one of its windows has focus or while a mouse button is held over one, so a key pressed
+// while firing never reached the pad and had to be pressed again. Key and mouse presses pass on
+// to the game unless the Video panel is open or an overlay is taking text. D1_OVERLAY_KEYS=1
+// restores the earlier behaviour. The first few such events are logged either way.
+static bool D1PassThroughOverlay(const SDL_Event& event) {
+    static const bool pc_layout = Input::D1PcLayout::Enabled();
+    static const bool keep = [] {
+        const char* v = std::getenv("D1_OVERLAY_KEYS");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (!pc_layout) {
+        return false;
+    }
+    if (event.type != SDL_EVENT_KEY_DOWN && event.type != SDL_EVENT_MOUSE_BUTTON_DOWN &&
+        event.type != SDL_EVENT_MOUSE_MOTION && event.type != SDL_EVENT_MOUSE_WHEEL) {
+        return false;
+    }
+    if (Core::D1Video::IsOpen() || ImGui::GetIO().WantTextInput) {
+        return false;
+    }
+    static int logged = 0;
+    if (logged < 8 && event.type == SDL_EVENT_KEY_DOWN) {
+        ++logged;
+        LOG_INFO(Input, "D1 overlay keys: an overlay wanted key {:#x}; {}",
+                 static_cast<u32>(event.key.key),
+                 keep ? "kept from the game (D1_OVERLAY_KEYS=1)" : "passed to the game");
+    }
+    return !keep;
+}
+
 void WindowSDL::WaitEvent() {
     // Called on main thread
     SDL_Event event;
@@ -226,7 +259,10 @@ void WindowSDL::WaitEvent() {
         // opened once but could not select a value on the second press. Releases still reach the
         // raw keyboard and regular pad bindings; libScePad is neutral while the panel is open.
         const bool video_consumed = Core::D1Video::ProcessEvent(event);
-        const bool imgui_consumed = ImGui::Core::ProcessEvent(&event);
+        bool imgui_consumed = ImGui::Core::ProcessEvent(&event);
+        if (imgui_consumed && !video_consumed && D1PassThroughOverlay(event)) {
+            imgui_consumed = false; // D1 (Platinum Banner)
+        }
         if (video_consumed || imgui_consumed) {
             if (Core::D1Video::IsOpen() && (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION ||
                                             event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||

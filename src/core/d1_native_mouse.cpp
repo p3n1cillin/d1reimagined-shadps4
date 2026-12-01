@@ -53,6 +53,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <span>
@@ -83,6 +84,9 @@ constexpr u64 CursorSite = 0x985D00;
 constexpr std::array<u8, 7> CursorSpan = {0x41, 0x8B, 0x9F, 0x10, 0x02, 0x00, 0x00};
 std::atomic<int> g_probe_hits{0};
 float g_sensitivity = 1.0f;
+bool g_absolute = false; // D1 (Platinum Banner): D1_MOUSE_CURSOR_ABS
+float g_space_w = 0.0f;
+float g_space_h = 0.0f;
 
 constexpr u64 LookSite = 0x91C7DC;
 constexpr std::array<u8, 7> LookSpan = {0x48, 0x89, 0x9D, 0xE0, 0xFC, 0xFF, 0xFF};
@@ -190,8 +194,80 @@ bool SetRelativeMode(bool on) {
     return true;
 }
 
+/// D1 (Platinum Banner): D1_MOUSE_CURSOR_ABS=1. The menu cursor is placed where the host pointer
+/// is over the game picture, instead of being moved by the pointer's travel, so the two cannot
+/// drift apart. The cursor's coordinate space is D1_MOUSE_CURSOR_SPACE=WxH; without it the first
+/// position seen is taken as the centre. It only writes when the pointer moved, so a pad's stick
+/// still moves the cursor.
+bool MoveCursorAbsolute(D1DetourRegisters* regs) {
+    float xy[2];
+    std::memcpy(xy, reinterpret_cast<const void*>(regs->r15 + 0x350), sizeof(xy));
+    static int logged = 0;
+    if (logged < 3) {
+        ++logged;
+        LOG_INFO(Input, "D1 mouse: menu cursor at ({}, {}), UI root {:#x}", xy[0], xy[1],
+                 regs->r15);
+    }
+    if (!g_absolute) {
+        return false;
+    }
+    if (g_raw) {
+        SetRelativeMode(false);
+    }
+    if (g_space_w <= 0.0f || g_space_h <= 0.0f) {
+        g_space_w = xy[0] * 2.0f;
+        g_space_h = xy[1] * 2.0f;
+        LOG_INFO(Input, "D1 mouse: cursor space taken as {} x {} (first position as centre)",
+                 g_space_w, g_space_h);
+        if (g_space_w <= 0.0f || g_space_h <= 0.0f) {
+            return true;
+        }
+    }
+    if (!GameHasFocus()) {
+        return true;
+    }
+    static POINT last_abs{-1, -1};
+    HWND window = GetForegroundWindow();
+    RECT rect{};
+    POINT p{};
+    if (!GetClientRect(window, &rect) || !GetCursorPos(&p)) {
+        return true;
+    }
+    if (p.x == last_abs.x && p.y == last_abs.y) {
+        return true; // an idle pointer leaves the stick's cursor alone
+    }
+    last_abs = p;
+    if (!ScreenToClient(window, &p)) {
+        return true;
+    }
+    const float cw = static_cast<float>(rect.right - rect.left);
+    const float ch = static_cast<float>(rect.bottom - rect.top);
+    if (cw <= 0.0f || ch <= 0.0f) {
+        return true;
+    }
+    // The game picture keeps its aspect ratio inside the client area.
+    const float aspect = g_space_w / g_space_h;
+    float iw = cw, ih = cw / aspect;
+    if (ih > ch) {
+        ih = ch;
+        iw = ch * aspect;
+    }
+    const float nx = (static_cast<float>(p.x) - (cw - iw) * 0.5f) / iw;
+    const float ny = (static_cast<float>(p.y) - (ch - ih) * 0.5f) / ih;
+    if (nx < 0.0f || nx > 1.0f || ny < 0.0f || ny > 1.0f) {
+        return true; // outside the picture
+    }
+    xy[0] = nx * g_space_w;
+    xy[1] = ny * g_space_h;
+    std::memcpy(reinterpret_cast<void*>(regs->r15 + 0x350), xy, sizeof(xy));
+    return true;
+}
+
 void PS4_SYSV_ABI MoveCursor(D1DetourRegisters* regs, u64) {
     g_cursor_tick.store(GetTickCount64(), std::memory_order_release);
+    if (MoveCursorAbsolute(regs)) {
+        return;
+    }
     static POINT last{};
     static bool have_last = false;
     if (g_raw && SetRelativeMode(false)) {
@@ -509,6 +585,14 @@ void Install() {
     g_look_sensitivity = EnvFloat("D1_MOUSE_LOOK_SENS", g_sensitivity);
     g_ads_sensitivity = EnvFloat("D1_MOUSE_ADS_SENS", 1.0f);
     g_invert_y = EnvOn("D1_MOUSE_INVERT_Y");
+    g_absolute = EnvOn("D1_MOUSE_CURSOR_ABS");
+    if (const char* space = std::getenv("D1_MOUSE_CURSOR_SPACE"); space != nullptr) {
+        float w = 0.0f, h = 0.0f;
+        if (std::sscanf(space, "%fx%f", &w, &h) == 2 && w > 0.0f && h > 0.0f) {
+            g_space_w = w;
+            g_space_h = h;
+        }
+    }
     if (const char* raw = std::getenv("D1_MOUSE_RAW"); raw && std::strcmp(raw, "0") == 0) {
         g_raw = false;
     }

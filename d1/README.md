@@ -105,6 +105,8 @@ All are off unless set. None of them changes behaviour that upstream games rely 
 | `D1_CLEAN_EXIT=0` | Default for CUSA00219 (`1` forces it for others): an unhandled guest exception, including the game's own fatal-error ud2 (logged as such), ends the process with the exception code after the log is flushed, instead of passing it to Windows error reporting. |
 | `D1_HITCH_HALT=0` | The game's hitch detector (thread BLOCK_DETECT, 0x92A3D0) halts it with RELEASE_VHALT when a watched job stalls past its limit. That never happens on a console, but on a loaded PC it can. With `0` it takes its report-only branch instead and the game carries on with its own recovery (cine-live10: a 53 s stall under disk load, then the halt during the repair). `1` only logs each stall. Unset: no detour, the game halts as on the console. |
 | `D1_OVERLAY_KEYS=1` | With `D1_PC_LAYOUT=1`, key and mouse presses reach the game even while an ImGui window reports that it wants input, unless the Video panel is open or an overlay is taking text. A mouse click left ImGui claiming the keyboard, so the next key presses (moving while firing) never reached the pad until pressed again. `1` restores the earlier behaviour. |
+| `D1_MOUSE_CURSOR_ABS=1` | With `D1_MOUSE_CURSOR` (or `D1_PC_LAYOUT`): the menu cursor is placed where the host pointer is, instead of moving by the mouse's travel, so the game's circle stays under the Windows pointer and a click lands on what is under it. The cursor's coordinate space is `D1_MOUSE_CURSOR_SPACE=WxH` (measured 1920x1080 on 56578); without it the first frames are used to detect it. |
+| `D1_MOUSE_CURSOR_SPACE=WxH` | The game's menu-cursor coordinate space for `D1_MOUSE_CURSOR_ABS`. |
 
 ## PC display options
 

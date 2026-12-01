@@ -5,8 +5,8 @@
 
 namespace Core::D1Stability {
 
-/// Installs the opt-in stability detours (D1_HITCH_HALT, see d1_stability.cpp). Call once the
-/// game's patches are applied.
+/// Installs the build-gated stability handlers and opt-in detours (see d1_stability.cpp). Call once
+/// the game's patches are applied.
 void Install();
 
 } // namespace Core::D1Stability

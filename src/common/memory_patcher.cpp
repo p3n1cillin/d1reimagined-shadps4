@@ -12,6 +12,7 @@
 #include "common/logging/log.h"
 #include "common/path_util.h"
 #include "core/d1_frame_rate.h"
+#include "core/d1_kbm_prompts.h"
 #include "core/d1_native_mouse.h"
 #include "core/d1_stability.h"
 #include "core/emulator_state.h"
@@ -277,6 +278,7 @@ void OnGameLoaded() {
     }
     ApplyPendingPatches();
     Core::D1NativeMouse::Install();
+    Core::D1KbmPrompts::Install(); // D1 (Platinum Banner)
     Core::D1FrameRate::Install();
     Core::D1Stability::Install();
 }

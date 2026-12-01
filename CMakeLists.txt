@@ -1075,6 +1075,8 @@ if (ARCHITECTURE STREQUAL "x86_64")
              src/core/d1_tag_override.h
              src/core/d1_native_mouse.cpp
              src/core/d1_native_mouse.h
+             src/core/d1_kbm_prompts.cpp
+             src/core/d1_kbm_prompts.h
              src/core/d1_stability.cpp
              src/core/d1_stability.h
              src/core/d1_thread_cpu.cpp

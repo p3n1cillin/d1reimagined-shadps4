@@ -76,7 +76,13 @@ _sceFiberSwitchEntry:
 
     # Set stack address to provided stack
     movq 0x18(%r11), %rsp
-    xorl %ebp, %ebp
+    # D1 (Platinum Banner): end the frame-pointer chain with a zero record {saved rbp 0, return
+    # address 0}, as for a new thread (stack_asm.cpp). With rbp = 0 and a real return address
+    # pushed by the call below, a guest stack walk (Destiny 56578's call-stack capture, 0x5d260)
+    # took the entry frame as having a caller and read address 8: the fault at 0x5d3c0.
+    pushq $0
+    pushq $0
+    movq %rsp, %rbp
 
     movq 0x20(%r11), %r10 # data->state
 

@@ -2,8 +2,9 @@
 rem Build shadPS4 for D1 Reimagined (upstream v0.19.0 + the d1 branch) with clang-cl and the
 rem MSVC/Windows SDK environment. The updater is off: a lab binary must not reach the network on
 rem its own. Discord RPC is built in but starts only with D1_DISCORD=1 (or the emulator's own
-rem discord_rpc_enabled); it talks to the local Discord app over its pipe, not to the network. HAVE_ENDIAN_H=OFF: LLVM 23 ships an endian.h without the Windows
-rem byte-order helpers, which would otherwise make the vendored LibreSSL skip its own definitions.
+rem discord_rpc_enabled); it talks to the local Discord app over its pipe, not to the network.
+rem HAVE_ENDIAN_H=OFF: LLVM 23 ships an endian.h without the Windows byte-order helpers, which
+rem would otherwise make the vendored LibreSSL skip its own definitions.
 rem
 rem Usage: d1\Build-D1ShadPS4.cmd [source-dir] [build-dir]
 rem Tool locations (set them when yours differ):

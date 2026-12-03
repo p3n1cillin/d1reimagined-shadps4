@@ -1,5 +1,5 @@
 {
-    "General": {
+    "Network": {
         "shad_net_enabled": true,
         "shadnet_server": "127.0.0.1:31313",
         "shadnet_webapi_server": "http://127.0.0.1:31315",

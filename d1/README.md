@@ -51,15 +51,17 @@ cmake --build build-d1 --parallel
 ## Settings
 
 Start shadPS4 once so it writes `user/config.json`, then change these keys (everything else stays
-at upstream's defaults). `config.d1.json` in this folder lists exactly these values.
+at upstream's defaults). `config.d1.json` in this folder lists exactly these values. The network keys live in
+the `Network` section: the emulator reads them from `General` only to migrate an old file, and only when
+`Network` does not have them yet, and saving removes them from `General`.
 
 | Key | Value | Why |
 |---|---|---|
-| `General.shad_net_enabled` | `true` | The game's PSN-side calls go to the project's local shadNet server. |
-| `General.shadnet_server` | `127.0.0.1:31313` | The project's `shadnet-server` (in d1reimagined-source). Never the public shadNet server. |
-| `General.shadnet_webapi_server` | `http://127.0.0.1:31315` | Same, for the web API. |
-| `General.connected_to_network` | `true` | The game signs on to the project's local servers. |
-| `General.enable_upnp` | `false` | Nothing should open ports on your router. |
+| `Network.shad_net_enabled` | `true` | The game's PSN-side calls go to the project's local shadNet server. |
+| `Network.shadnet_server` | `127.0.0.1:31313` | The project's `shadnet-server` (in d1reimagined-source). Never the public shadNet server. |
+| `Network.shadnet_webapi_server` | `http://127.0.0.1:31315` | Same, for the web API. |
+| `Network.connected_to_network` | `true` | The game signs on to the project's local servers. |
+| `Network.enable_upnp` | `false` | Nothing should open ports on your router. |
 | `Vulkan.pipeline_cache_enabled` | `true` | Much shorter loads after the first run. |
 | `GPU.window_width` / `window_height` | `1920` / `1080` | For recordings; any size works for play. |
 | `GPU.internal_screen_width` / `internal_screen_height` | `1920` / `1080` | The display resolution the game is told. |

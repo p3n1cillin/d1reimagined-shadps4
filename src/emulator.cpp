@@ -700,12 +700,16 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
 
 #ifdef ENABLE_DISCORD_RPC
         // Discord RPC
-        if (EmulatorSettings.IsDiscordRPCEnabled()) {
+        if (DiscordRPCHandler::IsD1Enabled() || EmulatorSettings.IsDiscordRPCEnabled()) {
             auto* rpc = Common::Singleton<DiscordRPCHandler::RPC>::Instance();
             if (rpc->getRPCEnabled() == false) {
                 rpc->init();
             }
-            rpc->setStatusPlaying(game_info.title, id);
+            if (DiscordRPCHandler::IsD1Enabled()) {
+                rpc->setStatusD1();
+            } else {
+                rpc->setStatusPlaying(game_info.title, id);
+            }
         }
 #endif
 

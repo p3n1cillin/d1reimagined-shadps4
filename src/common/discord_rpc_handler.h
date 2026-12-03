@@ -14,15 +14,20 @@ enum class RPCStatus {
     Playing,
 };
 
+// D1_DISCORD=1 turns the Destiny 1 Reimagined presence on, even with enableDiscordRPC off.
+bool IsD1Enabled();
+
 class RPC {
     std::uint64_t startTimestamp;
     bool rpcEnabled = false;
     RPCStatus status;
+    std::string d1State;
 
 public:
     void init();
     void setStatusIdling();
     void setStatusPlaying(const std::string& game_name, const std::string& game_id);
+    void setStatusD1();
     void shutdown();
     bool getRPCEnabled();
 };

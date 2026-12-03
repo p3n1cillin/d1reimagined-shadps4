@@ -1,16 +1,59 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include "common/logging/log.h"
 #include "discord_rpc_handler.h"
 
 namespace DiscordRPCHandler {
 
+namespace {
+
+constexpr const char* kDefaultAppId = "1139939140494971051";
+
+std::string GetEnv(const char* name) {
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+}
+
+// Cut to at most max_bytes without splitting a UTF-8 sequence.
+std::string TruncateUtf8(std::string s, size_t max_bytes) {
+    if (s.size() <= max_bytes) {
+        return s;
+    }
+    size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) {
+        --n;
+    }
+    s.resize(n);
+    return s;
+}
+
+} // namespace
+
+bool IsD1Enabled() {
+    return GetEnv("D1_DISCORD") == "1";
+}
+
 void RPC::init() {
     DiscordEventHandlers handlers{};
 
-    Discord_Initialize("1139939140494971051", &handlers, 1, nullptr);
+    static std::string appId = kDefaultAppId;
+    if (IsD1Enabled()) {
+        const std::string env_id = GetEnv("D1_DISCORD_APP_ID");
+        if (!env_id.empty()) {
+            const bool ok = env_id.size() >= 17 && env_id.size() <= 20 &&
+                            env_id.find_first_not_of("0123456789") == std::string::npos;
+            if (ok) {
+                appId = env_id;
+            } else {
+                LOG_WARNING(Common, "D1_DISCORD_APP_ID ignored: not 17 to 20 digits");
+            }
+        }
+    }
+    Discord_Initialize(appId.c_str(), &handlers, 1, nullptr);
     startTimestamp = time(nullptr);
     rpcEnabled = true;
 }
@@ -38,6 +81,25 @@ void RPC::setStatusPlaying(const std::string& game_name, const std::string& game
     rpc.largeImageText = game_name.c_str();
     rpc.startTimestamp = startTimestamp;
 
+    status = RPCStatus::Playing;
+    Discord_UpdatePresence(&rpc);
+}
+
+void RPC::setStatusD1() {
+    DiscordRichPresence rpc{};
+
+    d1State = TruncateUtf8(GetEnv("D1_DISCORD_STATE"), 127);
+    rpc.details = "Destiny 1 Reimagined";
+    if (!d1State.empty()) {
+        rpc.state = d1State.c_str();
+    }
+    rpc.largeImageKey =
+        "https://cdn.jsdelivr.net/gh/p3n1cillin/d1reimagined-source@main/branding/mark-512.png";
+    rpc.largeImageText = "Destiny 1 Reimagined";
+    rpc.startTimestamp = startTimestamp;
+
+    LOG_INFO(Common, "D1 Discord presence set (D1_DISCORD=1, state line {})",
+             d1State.empty() ? "none" : "set");
     status = RPCStatus::Playing;
     Discord_UpdatePresence(&rpc);
 }

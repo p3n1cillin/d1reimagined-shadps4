@@ -44,7 +44,7 @@ the updater turned off (a lab binary must not reach the network by itself). The 
 Follow upstream's `documents/building-linux.md`, and configure with the same switches:
 
 ```
-cmake -S . -B build-d1 -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_DISCORD_RPC=OFF -DENABLE_UPDATER=OFF
+cmake -S . -B build-d1 -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_DISCORD_RPC=ON -DENABLE_UPDATER=OFF
 cmake --build build-d1 --parallel
 ```
 

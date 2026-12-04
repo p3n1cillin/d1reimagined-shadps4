@@ -280,3 +280,7 @@ is optional:
 - `start` is unix seconds for the elapsed timer; 0 or absent keeps the game start time. `updated`
   is ignored by the emulator.
 - A missing or unparsable file keeps the last good presence and logs a warning at most every 5 minutes.
+
+## Displayed game version
+
+The window title and the "App Version" log line show the larger of param.sfo's `APP_VER` and `VERSION` when both are `NN.NN` (the dump has `APP_VER` 01.00 and `VERSION` 01.33, shown as 01.33); patch and compat matching keep using `APP_VER`.

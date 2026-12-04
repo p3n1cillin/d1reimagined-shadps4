@@ -22,6 +22,7 @@
 #ifdef ENABLE_DISCORD_RPC
 #include "common/discord_rpc_handler.h"
 #endif
+#include "common/d1_display_version.h"
 #include "common/elf_info.h"
 #include "common/memory_patcher.h"
 #include "common/ntapi.h"
@@ -397,6 +398,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     std::string id;
     std::string title;
     std::string app_version;
+    std::string display_version;
     u32 sdk_version;
     u32 fw_version;
     bool param_sfo_exists = false;
@@ -417,6 +419,17 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
         title = param_sfo->GetString("TITLE").value_or("Unknown title");
         fw_version = param_sfo->GetInteger("SYSTEM_VER").value_or(0x4700000);
         app_version = param_sfo->GetString("APP_VER").value_or("Unknown version");
+        std::optional<std::string_view> version_field;
+        for (const auto& entry : param_sfo->GetEntries()) {
+            if (entry.key == "VERSION" && entry.param_fmt == PSFEntryFmt::Text) {
+                version_field = param_sfo->GetString("VERSION");
+                break;
+            }
+        }
+        display_version =
+            Common::D1DisplayVersion(app_version, version_field.value_or(std::string_view{}));
+        LOG_INFO(Loader, "param.sfo: APP_VER {}, VERSION {} (shown as {})", app_version,
+                 version_field.value_or(std::string_view{"none"}), display_version);
         if (const auto raw_attributes = param_sfo->GetInteger("ATTRIBUTE")) {
             psf_attributes.raw = *raw_attributes;
         }
@@ -538,7 +551,8 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
 
     if (param_sfo_exists) {
         LOG_INFO(Loader, "Game id: {} Title: {}", id, title);
-        LOG_INFO(Loader, "Fw: {:#x} App Version: {}", fw_version, app_version);
+        LOG_INFO(Loader, "Fw: {:#x} App Version: {}", fw_version,
+                 display_version.empty() ? app_version : display_version);
         LOG_INFO(Loader, "param.sfo SDK version: {:#x}", sdk_version);
         LOG_INFO(Loader, "eboot SDK version: {:#x}", game_info.sdk_ver);
         LOG_INFO(Loader, "PSVR Supported: {}", (bool)psf_attributes.support_ps_vr.Value());
@@ -590,7 +604,8 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
     game_info.trophy_index_map =
         ExtractTrophies("/app0/sce_sys/npbind.dat", "/app0/sce_sys/trophy");
 
-    std::string game_title = fmt::format("{} - {} <{}>", id, title, app_version);
+    std::string game_title = fmt::format("{} - {} <{}>", id, title,
+                                         display_version.empty() ? app_version : display_version);
     std::string window_title = "";
     std::string remote_url(Common::g_scm_remote_url);
     std::string remote_host = Common::GetRemoteNameFromLink();

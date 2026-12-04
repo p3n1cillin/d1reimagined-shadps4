@@ -17,10 +17,13 @@
 #include "common/memory_patcher.h"
 #include "common/path_util.h"
 #include "common/signal_context.h"
+#include "common/singleton.h"
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/threads/exception.h"
 #include "core/libraries/kernel/threads/pthread.h"
+#include "core/libraries/kernel/threads/thread_state.h"
+#include "core/linker.h"
 #include "core/signals.h"
 #include "emulator.h"
 
@@ -203,6 +206,109 @@ static void DumpGuestFaultMemory(const Libraries::Kernel::Mcontext& mc) {
     DumpGuestMemory("r13", mc.mc_r13, 0x40);
 }
 
+// Producer of the deferred-command queue in build 56578 (eboot-relative): 0x4d12b0 up to the
+// function after it.
+static constexpr u64 ProducerBegin = 0x4d12b0;
+static constexpr u64 ProducerEnd = 0x4d15d0;
+
+struct FaultThreadSnapshot {
+    char name[32];
+    u64 rip, rsp, rdi, r12;
+};
+
+// Where every other guest thread is, taken once per process at the first fault. Handles are
+// duplicated under the thread-list locks (try_lock, never blocking), then each thread is suspended
+// just long enough to read its context; nothing allocates or logs while a thread is suspended.
+static void LogOtherGuestThreads() {
+    using namespace Libraries::Kernel;
+    constexpr size_t MaxThreads = 64;
+    struct Target {
+        HANDLE handle;
+        char name[32];
+    };
+    static Target targets[MaxThreads];
+    static FaultThreadSnapshot snaps[MaxThreads];
+    size_t count = 0;
+    auto* state = Common::Singleton<ThreadState>::Instance();
+    {
+        std::unique_lock list_lock{state->thread_list_lock, std::try_to_lock};
+        std::unique_lock host_lock{state->host_ctx_lock, std::try_to_lock};
+        if (!list_lock.owns_lock() || !host_lock.owns_lock()) {
+            LOG_WARNING(Debug, "D1 guest fault thread: thread list busy, skipped");
+            return;
+        }
+        const DWORD self = GetCurrentThreadId();
+        for (Pthread* thread : state->threads) {
+            if (count >= MaxThreads) {
+                break;
+            }
+            auto it = state->host_contexts.find(thread);
+            if (it == state->host_contexts.end() || !it->second->native_thr) {
+                continue;
+            }
+            auto* native = it->second->native_thr.get();
+            HANDLE src = reinterpret_cast<HANDLE>(native->GetHandle());
+            if (src == nullptr || GetThreadId(src) == self) {
+                continue;
+            }
+            HANDLE dup = nullptr;
+            if (!DuplicateHandle(GetCurrentProcess(), src, GetCurrentProcess(), &dup,
+                                 THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                                     THREAD_QUERY_LIMITED_INFORMATION,
+                                 FALSE, 0)) {
+                continue;
+            }
+            targets[count].handle = dup;
+            std::strncpy(targets[count].name, it->second->name.c_str(),
+                         sizeof(targets[count].name) - 1);
+            targets[count].name[sizeof(targets[count].name) - 1] = '\0';
+            count++;
+        }
+    }
+    size_t got = 0;
+    for (size_t i = 0; i < count; i++) {
+        FaultThreadSnapshot& snap = snaps[i];
+        snap = {};
+        std::memcpy(snap.name, targets[i].name, sizeof(snap.name));
+        if (SuspendThread(targets[i].handle) == static_cast<DWORD>(-1)) {
+            snap.rip = ~0ull;
+            continue;
+        }
+        CONTEXT win_ctx{};
+        win_ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(targets[i].handle, &win_ctx)) {
+            snap.rip = win_ctx.Rip;
+            snap.rsp = win_ctx.Rsp;
+            snap.rdi = win_ctx.Rdi;
+            snap.r12 = win_ctx.R12;
+            got++;
+        } else {
+            snap.rip = ~0ull;
+        }
+        ResumeThread(targets[i].handle);
+    }
+    for (size_t i = 0; i < count; i++) {
+        CloseHandle(targets[i].handle);
+    }
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    const Core::Module* eboot = linker ? linker->GetModule(0) : nullptr;
+    const u64 base = eboot ? eboot->GetBaseAddress() : 0;
+    LOG_WARNING(Debug, "D1 guest fault thread: {} of {} threads read, eboot base={:#x}", got, count,
+                base);
+    for (size_t i = 0; i < count; i++) {
+        const FaultThreadSnapshot& snap = snaps[i];
+        if (snap.rip == ~0ull) {
+            LOG_WARNING(Debug, "D1 guest fault thread: {} unreadable", snap.name);
+            continue;
+        }
+        const bool in_producer =
+            base != 0 && snap.rip >= base + ProducerBegin && snap.rip < base + ProducerEnd;
+        LOG_WARNING(Debug, "D1 guest fault thread: {} rip={:#x} rsp={:#x} rdi={:#x} r12={:#x}{}",
+                    snap.name, snap.rip, snap.rsp, snap.rdi, snap.r12,
+                    in_producer ? " in producer 0x4d12b0..0x4d13a0" : "");
+    }
+}
+
 static void LogGuestFault(const EXCEPTION_RECORD& record, const Libraries::Kernel::Ucontext& ctx) {
     static std::mutex mutex;
     static std::set<u64> seen;
@@ -229,6 +335,22 @@ static void LogGuestFault(const EXCEPTION_RECORD& record, const Libraries::Kerne
                 mc.mc_rsi, mc.mc_rdi, mc.mc_rbp, mc.mc_rsp, mc.mc_r12, mc.mc_r13, mc.mc_r15);
     if (D1GuestFaultDump()) {
         DumpGuestFaultMemory(mc);
+        static bool threads_done = false; // under the mutex held above
+        if (!threads_done) {
+            threads_done = true;
+            LogOtherGuestThreads();
+            Sleep(50);
+            DumpGuestMemory("rsi after 50ms", mc.mc_rsi, 0x40);
+            u32 pending = 0;
+            if (ReadGuestBytes(mc.mc_r15 + 0x18000, reinterpret_cast<u8*>(&pending),
+                               sizeof(pending))) {
+                LOG_WARNING(Debug, "D1 guest fault dump: pending after 50ms @{:#x}: {}",
+                            mc.mc_r15 + 0x18000, pending);
+            } else {
+                LOG_WARNING(Debug, "D1 guest fault dump: pending after 50ms @{:#x}: unreadable",
+                            mc.mc_r15 + 0x18000);
+            }
+        }
     }
 }
 

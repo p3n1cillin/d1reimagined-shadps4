@@ -1,6 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <set>
 #include "common/arch.h"
 #include "common/assert.h"
 #include "common/thread.h"
@@ -32,6 +37,11 @@ extern "C" void* PS4_SYSV_ABI _runOnAnotherStack(void* arg, void* func,
 void* PS4_SYSV_ABI _runOnAnotherStack(void* arg, void* func, void* stackb) {
     UNREACHABLE_MSG("_runOnAnotherStack not implemented on target architecture.");
 }
+#endif
+
+#if defined(ARCH_X86_64)
+extern "C" void* PS4_SYSV_ABI _callGuestWithFrame(void* func, void* a0, void* a1,
+                                                  void* a2) asm("_callGuestWithFrame");
 #endif
 
 namespace Libraries::Kernel {
@@ -1028,20 +1038,78 @@ struct WrapperArgs {
     Ucontext* context;
 };
 
+void CallGuestWithFrame(void* func, void* a0, void* a1, void* a2) {
+#if defined(ARCH_X86_64)
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_GUEST_SIGNAL_FRAME");
+        return !(v && std::strcmp(v, "0") == 0);
+    }();
+    if (enabled) {
+        _callGuestWithFrame(func, a0, a1, a2);
+        return;
+    }
+#endif
+    reinterpret_cast<void(PS4_SYSV_ABI*)(void*, void*, void*)>(func)(a0, a1, a2);
+}
+
 static void PS4_SYSV_ABI CallbackWrapper(void* arg) {
     WrapperArgs& a = *reinterpret_cast<WrapperArgs*>(arg);
 
     if (a.action->sa_flags & POSIX_SA_SIGINFO) {
         auto sigaction_handler = a.action->__sigaction_handler.sigaction;
         if (sigaction_handler != nullptr) {
-            sigaction_handler(a.sig, a.info, a.context);
+            CallGuestWithFrame(reinterpret_cast<void*>(sigaction_handler),
+                               reinterpret_cast<void*>(static_cast<intptr_t>(a.sig)), a.info,
+                               a.context);
         }
     } else {
         auto signal_handler = a.action->__sigaction_handler.handler;
         if (signal_handler != nullptr) {
-            signal_handler(a.sig);
+            CallGuestWithFrame(reinterpret_cast<void*>(signal_handler),
+                               reinterpret_cast<void*>(static_cast<intptr_t>(a.sig)), nullptr,
+                               nullptr);
         }
     }
+}
+
+static void LogGuestSignal(s32 sig, const Siginfo* info, const Ucontext* context,
+                           const Sigaction& action) {
+    static std::mutex mutex;
+    static std::set<std::pair<s32, u64>> seen;
+    static int lines = 0;
+    static std::atomic<bool> capped{false};
+    if (capped.load(std::memory_order_relaxed)) {
+        return;
+    }
+    u64 rip = 0;
+#if defined(ARCH_X86_64)
+    if (context) {
+        rip = context->uc_mcontext.mc_rip;
+    }
+#endif
+    static std::set<std::pair<s32, u64>> repeated;
+    std::scoped_lock lk{mutex};
+    if (lines >= 20) {
+        return;
+    }
+    if (!seen.emplace(sig, rip).second) {
+        if (!repeated.emplace(sig, rip).second) {
+            return;
+        }
+        ++lines;
+        LOG_WARNING(Lib_Kernel,
+                    "D1 guest fault repeats at rip={:#x} sig={} (the guest handler returned "
+                    "without fixing it)",
+                    rip, sig);
+        return;
+    }
+    if (++lines >= 20) {
+        capped.store(true, std::memory_order_relaxed);
+    }
+    const auto handler = reinterpret_cast<uintptr_t>(action.__sigaction_handler.handler);
+    LOG_WARNING(Lib_Kernel, "D1 guest signal: sig={} si_addr={} rip={:#x} handler={:#x} default={}",
+                sig, info ? info->_si_addr : nullptr, rip, handler,
+                handler == POSIX_SIG_DFL || handler == POSIX_SIG_IGN);
 }
 
 bool Pthread::DispatchSignal(s32 sig, Siginfo* info, Ucontext* context) {
@@ -1051,6 +1119,7 @@ bool Pthread::DispatchSignal(s32 sig, Siginfo* info, Ucontext* context) {
 
     // the handler is allowed to change the installed action so a copy is needed
     const auto action = PosixActions[sig - 1];
+    LogGuestSignal(sig, info, context, action);
 
     auto handler = action.__sigaction_handler.handler;
 

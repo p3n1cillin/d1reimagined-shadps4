@@ -570,7 +570,8 @@ void PS4_SYSV_ABI sceCallbackHandler(int sig, Siginfo* info, Ucontext* context) 
     if (!cb) {
         UNREACHABLE(); // should be impossible unless race conditions perhaps
     }
-    cb(sig, context);
+    CallGuestWithFrame(reinterpret_cast<void*>(cb),
+                       reinterpret_cast<void*>(static_cast<intptr_t>(sig)), context, nullptr);
 }
 
 // libkernel has a check in sceKernelInstallExceptionHandler and sceKernelRemoveExceptionHandler for

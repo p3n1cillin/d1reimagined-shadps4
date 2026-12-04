@@ -79,7 +79,9 @@ All are off unless set. None of them changes behaviour that upstream games rely 
 | `D1_VIDEO=0` | Disables the D1 56578 Video controls. F10 opens the overlay during gameplay when enabled and the build matches. It applies 30/60/100/144/240/uncapped live and saves 1080p/1440p/4K for the next start. The overlay owns input while open. Choices persist under `D1Video` in `user/config.json`; its writer preserves every other byte. `D1_FPS` overrides the saved rate at boot for diagnostics. Resolution uses the native surface/display allocation patches and experimental wide views described in the source project's resolution note. |
 | `D1_NATIVE_VIDEO_DIR=<private-directory>` | Selects the native Settings → Display directory on 56578 when D1 Video is enabled. Without an override, installing the generated directory as `d1-native-video` under the emulator's user directory enables the controls on ordinary launches. Generate it with the source project's `d1-cui-video.py`, using the authored Helmet group for `--template-group` and `--existing-group`, `--group-title Display`, and the decoded English string inputs. This keeps the Helmet setting and adds Frame Rate and Resolution with the same persistence and restart behavior as F10. The loader compares original decoded tags before applying candidate data. Added labels are English. The separate `--graph` mode remains experimental. Keep generated files and original game inputs private. |
 | `D1_NATIVE_VIDEO_TRACE=1` | With the native-settings experiment, logs a bounded set of string lookup results and invalid candidate entry addresses. Uses matched 56578 instructions and leaves lookup results unchanged; avoids attaching an exception debugger during menu loading. Off by default. |
-| `D1_DISCORD=1` | Discord rich presence for the project: "Destiny 1 Reimagined" with the project's mark, and the time since the game started. It starts even with the emulator's own `discord_rpc_enabled` off; without it, upstream's presence (title and store cover) runs only when that setting is on. The emulator talks only to the Discord app on this PC, over its local pipe; Discord itself fetches the image. `D1_DISCORD_STATE=TEXT` adds a second line (up to 127 bytes). `D1_DISCORD_APP_ID=ID` (17 to 20 digits) uses another Discord application, whose name Discord shows as "Playing <name>"; the default is upstream shadPS4's application. |
+| `D1_DISCORD=1` | Discord rich presence for the project: "Destiny 1 Reimagined" with the project's mark, and the time since the game started. It starts even with the emulator's own `discord_rpc_enabled` off; without it, upstream's presence (title and store cover) runs only when that setting is on. The emulator talks only to the Discord app on this PC, over its local pipe; Discord itself fetches the image. `D1_DISCORD_STATE=TEXT` adds a second line (up to 127 bytes). `D1_DISCORD_APP_ID=ID` (17 to 20 digits) uses another Discord application, whose name Discord shows as "Playing <name>"; the default is the D1 Reimagined application (id 1564403399628423330), whose art assets are `logo`, `orbit`, `mission` and `tower`. `D1_DISCORD_STATUS_FILE=PATH` follows a status file the servers or launcher write (see below). |
+| `D1_GUEST_SIGNAL_FRAME=0` | Default on. Guest signal and exception handlers (`sceKernelInstallExceptionHandler`, `sigaction`) are entered through a trampoline that pushes a zero frame record, so the game's 64-deep rbp-chain stack walk (eboot+0x5d3c0 in build 56578) stops at the handler instead of running into host frames and faulting. `0` keeps the old direct call. Each distinct (signal, rip) pair is logged once, at most 20 lines a run: `D1 guest signal: sig={} si_addr={} rip={} handler={} default={}`. On Windows an access violation that reaches the guest handler also logs the real data address, once per rip: `D1 guest fault: rip={} access={read|write|exec} addr={} rax={} rbx={} rcx={} rdx={} rsi={} rdi={} rbp={} rsp={} r12={} r13={} r15={}` (`si_addr` still carries the rip). If the same (signal, rip) is dispatched again, the handler returned without fixing it, and `D1 guest fault repeats at rip={} sig={} (the guest handler returned without fixing it)` is logged once. Both share the 20-line cap. |
+| `D1_GUEST_FAULT_DUMP=1` | Default off. Windows only. For the first guest access violation at each rip (same dedup and 20-line cap as `D1 guest fault`), also logs memory read through a committed-and-readable check (`unreadable` if not): `D1 guest fault dump: {label} @{addr}: {hex}` with 64 bytes at rdx+rcx-0x40, rdx+rcx and rdx+rcx+0x40 (labels `block n-1`, `block n`, `block n+1`), `D1 guest fault dump: pending @{addr}: {count}` for the dword at r15+0x18000, `entry {i}` (64 bytes at r15+i*0x600, i below min(count, 16)), `rsi` and `r13` (64 bytes each). The register roles are those at eboot+0x4cd7ea in build 56578. |
 | `D1_GUEST_IP=a.b.c.d` | The guest's own IP address. Used only if it belongs to this machine; otherwise a UDP route probe picks it (nothing is sent). |
 | `D1_VOLUME_SLICES=0..3` | How a render target over the colour-grading LUT is handled. Default 3 (a fresh 2D image, the fix); 1 and 2 are earlier experiments; 0 is upstream's handling of that case. The other LUT fixes (expanding, extending the predecessor) are always on. |
 | `D1_LUT_ONCE=1` | Off by default. Once the colour-grading LUT is known to be a 3D volume at its address, the render target's 2D array is created at the volume's full depth (32 layers), so the per-slice requests find it instead of growing it one layer at a time (31 image creates and 31 copies a frame without it). Logs once when it takes effect, and `D1 LUT: N expansions in 10 s` every 10 s with or without it. |
@@ -257,3 +259,30 @@ sending there too, following its [CONTRIBUTING.md](../CONTRIBUTING.md) (includin
 Project-wide tasks and research live in
 [d1reimagined-source](https://github.com/p3n1cillin/d1reimagined-source/issues). Working with an AI
 agent? Point it at [AGENTS.md](../AGENTS.md).
+
+## Discord status file (`D1_DISCORD_STATUS_FILE`)
+
+With `D1_DISCORD=1` and `D1_DISCORD_STATUS_FILE=<path>`, the emulator checks the file every 5 s on a
+background thread and rereads it only when its modification time or size changes. The file is a UTF-8
+JSON object that the servers or launcher write atomically (temporary file, then rename). Every field
+is optional:
+
+```json
+{"details": "A Guardian Rises", "state": "Story mission · Cosmodrome, Earth",
+ "large_image": "mission", "large_text": "D1 Reimagined",
+ "small_image": "logo", "small_text": "D1 Reimagined tester build",
+ "start": 1796352000, "updated": 1796352000123}
+```
+
+- `details` and `state` are cut to 127 bytes. `D1_DISCORD_STATE` stays the second line until a status
+  file has been read.
+- `large_image` and `small_image` are asset keys of the application: `logo`, `orbit`, `mission`,
+  `tower`. Without `large_image` the default is `logo` (the default application) or the project mark
+  URL (a custom `D1_DISCORD_APP_ID`).
+- `start` is unix seconds for the elapsed timer; 0 or absent keeps the game start time. `updated`
+  is ignored by the emulator.
+- A missing or unparsable file keeps the last good presence and logs a warning at most every 5 minutes.
+
+## Displayed game version
+
+The window title and the "App Version" log line show the larger of param.sfo's `APP_VER` and `VERSION` when both are `NN.NN` (for example `APP_VER` 01.00 with `VERSION` 01.33 is shown as 01.33); patch and compat matching keep using `APP_VER`.

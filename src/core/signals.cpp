@@ -1,8 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <set>
+#include <string>
 #include <fmt/format.h>
 #include "common/arch.h"
 #include "common/assert.h"
@@ -39,6 +43,99 @@ static bool D1CleanExit() {
         return std::strcmp(v, "0") != 0;
     }
     return MemoryPatcher::g_game_serial == "CUSA00219";
+}
+
+static bool D1GuestFaultDump() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_GUEST_FAULT_DUMP");
+        return v != nullptr && *v != '\0' && std::strcmp(v, "0") != 0;
+    }();
+    return enabled;
+}
+
+static bool ReadGuestBytes(u64 address, u8* out, size_t size) {
+    if (address == 0 || address + size < address) {
+        return false;
+    }
+    u64 cursor = address;
+    const u64 end = address + size;
+    while (cursor < end) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &info, sizeof(info)) == 0 ||
+            info.State != MEM_COMMIT || (info.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+            (info.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                             PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) {
+            return false;
+        }
+        cursor = reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
+    }
+    std::memcpy(out, reinterpret_cast<const void*>(address), size);
+    return true;
+}
+
+static void DumpGuestMemory(const std::string& label, u64 address, size_t size) {
+    u8 bytes[0x40];
+    if (size > sizeof(bytes) || !ReadGuestBytes(address, bytes, size)) {
+        LOG_WARNING(Debug, "D1 guest fault dump: {} @{:#x}: unreadable", label, address);
+        return;
+    }
+    std::string hex;
+    for (size_t i = 0; i < size; i++) {
+        hex += fmt::format("{:02x}", bytes[i]);
+    }
+    LOG_WARNING(Debug, "D1 guest fault dump: {} @{:#x}: {}", label, address, hex);
+}
+
+// rdx/rcx/r15/rsi/r13 as at eboot+0x4cd7ea in build 56578: rdx+rcx = the handle manager's block
+// descriptor (64 bytes), r15 = the deferred-command queue (0x600-byte entries, pending count at
+// +0x18000; both read from that build's disassembly of 0x4cd6a0), rsi = the faulting entry, r13 =
+// the flush's index array. Meaningful only at that rip; other faults dump whatever these registers
+// point at.
+static void DumpGuestFaultMemory(const Libraries::Kernel::Mcontext& mc) {
+    const u64 block = mc.mc_rdx + mc.mc_rcx;
+    DumpGuestMemory("block n-1", block - 0x40, 0x40);
+    DumpGuestMemory("block n", block, 0x40);
+    DumpGuestMemory("block n+1", block + 0x40, 0x40);
+    u32 pending = 0;
+    if (!ReadGuestBytes(mc.mc_r15 + 0x18000, reinterpret_cast<u8*>(&pending), sizeof(pending))) {
+        LOG_WARNING(Debug, "D1 guest fault dump: pending @{:#x}: unreadable", mc.mc_r15 + 0x18000);
+    } else {
+        LOG_WARNING(Debug, "D1 guest fault dump: pending @{:#x}: {}", mc.mc_r15 + 0x18000, pending);
+        for (u32 i = 0; i < pending && i < 16; i++) {
+            DumpGuestMemory(fmt::format("entry {}", i), mc.mc_r15 + u64{i} * 0x600, 0x40);
+        }
+    }
+    DumpGuestMemory("rsi", mc.mc_rsi, 0x40);
+    DumpGuestMemory("r13", mc.mc_r13, 0x40);
+}
+
+static void LogGuestFault(const EXCEPTION_RECORD& record, const Libraries::Kernel::Ucontext& ctx) {
+    static std::mutex mutex;
+    static std::set<u64> seen;
+    static int lines = 0;
+    static std::atomic<bool> capped{false};
+    if (capped.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const auto& mc = ctx.uc_mcontext;
+    std::scoped_lock lk{mutex};
+    if (lines >= 20 || !seen.emplace(mc.mc_rip).second) {
+        return;
+    }
+    if (++lines >= 20) {
+        capped.store(true, std::memory_order_relaxed);
+    }
+    const u64 kind = record.NumberParameters > 0 ? record.ExceptionInformation[0] : ~0ull;
+    const char* access = kind == 0 ? "read" : kind == 1 ? "write" : kind == 8 ? "exec" : "unknown";
+    const u64 data_address = record.NumberParameters > 1 ? record.ExceptionInformation[1] : 0;
+    LOG_WARNING(Debug,
+                "D1 guest fault: rip={:#x} access={} addr={:#x} rax={:#x} rbx={:#x} rcx={:#x} "
+                "rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} r12={:#x} r13={:#x} r15={:#x}",
+                mc.mc_rip, access, data_address, mc.mc_rax, mc.mc_rbx, mc.mc_rcx, mc.mc_rdx,
+                mc.mc_rsi, mc.mc_rdi, mc.mc_rbp, mc.mc_rsp, mc.mc_r12, mc.mc_r13, mc.mc_r15);
+    if (D1GuestFaultDump()) {
+        DumpGuestFaultMemory(mc);
+    }
 }
 
 static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
@@ -146,6 +243,10 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     }
 
     if (guest_info._si_signo != 0) {
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_curthread) {
+            // D1: the real data address and registers, before the guest handler runs
+            LogGuestFault(*pExp->ExceptionRecord, guest_context);
+        }
         if (g_curthread &&
             g_curthread->DispatchSignal(guest_info._si_signo, &guest_info, &guest_context)) {
             return EXCEPTION_CONTINUE_EXECUTION;

@@ -67,6 +67,24 @@ asm(R"(
   ret
 )");
 
+asm(R"(
+.global _callGuestWithFrame
+_callGuestWithFrame:
+  # D1: zero frame record so the guest's rbp-chain walks end here
+  pushq %rbp
+  pushq $0
+  pushq $0
+  movq %rsp, %rbp
+  movq %rdi, %rax
+  movq %rsi, %rdi
+  movq %rdx, %rsi
+  movq %rcx, %rdx
+  callq *%rax
+  addq $16, %rsp
+  popq %rbp
+  ret
+)");
+
 #elif defined(__arm64__) || defined(__aarch64__)
 
 asm(R"(

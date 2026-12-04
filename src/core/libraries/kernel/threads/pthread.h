@@ -720,4 +720,7 @@ void RegisterRtld(Core::Loader::SymbolsResolver* sym);
 void RegisterKernelEventFlag(Core::Loader::SymbolsResolver* sym);
 void RegisterPthreadClean(Core::Loader::SymbolsResolver* sym);
 
+// D1: calls a guest function with a zero frame record (D1_GUEST_SIGNAL_FRAME, default on).
+void CallGuestWithFrame(void* func, void* a0, void* a1, void* a2);
+
 } // namespace Libraries::Kernel

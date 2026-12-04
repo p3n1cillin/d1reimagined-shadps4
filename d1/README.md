@@ -285,4 +285,4 @@ is optional:
 
 ## Displayed game version
 
-The window title and the "App Version" log line show the larger of param.sfo's `APP_VER` and `VERSION` when both are `NN.NN` (the dump has `APP_VER` 01.00 and `VERSION` 01.33, shown as 01.33); patch and compat matching keep using `APP_VER`.
+The window title and the "App Version" log line show the larger of param.sfo's `APP_VER` and `VERSION` when both are `NN.NN` (for example `APP_VER` 01.00 with `VERSION` 01.33 is shown as 01.33); patch and compat matching keep using `APP_VER`.

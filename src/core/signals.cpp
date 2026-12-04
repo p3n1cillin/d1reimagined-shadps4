@@ -86,7 +86,11 @@ static void DumpGuestMemory(const std::string& label, u64 address, size_t size) 
     LOG_WARNING(Debug, "D1 guest fault dump: {} @{:#x}: {}", label, address, hex);
 }
 
-// rdx/rcx/r15/rsi/r13 as at eboot+0x4cd7ea in build 56578.
+// rdx/rcx/r15/rsi/r13 as at eboot+0x4cd7ea in build 56578: rdx+rcx = the handle manager's block
+// descriptor (64 bytes), r15 = the deferred-command queue (0x600-byte entries, pending count at
+// +0x18000; both read from that build's disassembly of 0x4cd6a0), rsi = the faulting entry, r13 =
+// the flush's index array. Meaningful only at that rip; other faults dump whatever these registers
+// point at.
 static void DumpGuestFaultMemory(const Libraries::Kernel::Mcontext& mc) {
     const u64 block = mc.mc_rdx + mc.mc_rcx;
     DumpGuestMemory("block n-1", block - 0x40, 0x40);

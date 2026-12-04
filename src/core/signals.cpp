@@ -198,9 +198,24 @@ static void DumpGuestFaultMemoryOldSite(const Libraries::Kernel::Mcontext& mc) {
         LOG_WARNING(Debug, "D1 guest fault dump: pending @{:#x}: unreadable", mc.mc_r15 + 0x18000);
     } else {
         LOG_WARNING(Debug, "D1 guest fault dump: pending @{:#x}: {}", mc.mc_r15 + 0x18000, pending);
-        for (u32 i = 0; i < pending && i < 16; i++) {
-            DumpGuestMemory(fmt::format("entry {}", i), mc.mc_r15 + u64{i} * 0x600, 0x40);
+        std::string foreign;
+        for (u32 i = 0; i < pending && i < 64; i++) {
+            const u64 slot = mc.mc_r15 + u64{i} * 0x600;
+            DumpGuestMemory(fmt::format("slot {}", i), slot, 0x20);
+            u8 head[0x20];
+            if (!ReadGuestBytes(slot, head, sizeof(head)) || head[4] == 1) {
+                continue;
+            }
+            foreign += fmt::format("{}{}", foreign.empty() ? "" : ",", i);
+            DumpGuestMemory(fmt::format("slot {} full", i), slot, 0x80);
+            u64 q0 = 0;
+            u64 q10 = 0;
+            std::memcpy(&q0, head, sizeof(q0));
+            std::memcpy(&q10, head + 0x10, sizeof(q10));
+            DumpGuestMemory(fmt::format("slot {} -> q0", i), q0, 0x80);
+            DumpGuestMemory(fmt::format("slot {} -> q10", i), q10, 0x80);
         }
+        LOG_WARNING(Debug, "D1 guest fault dump: pending {}, foreign slots [{}]", pending, foreign);
     }
     DumpGuestMemory("rsi", mc.mc_rsi, 0x40);
     DumpGuestMemory("r13", mc.mc_r13, 0x40);

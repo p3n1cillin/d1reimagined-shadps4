@@ -1087,8 +1087,20 @@ static void LogGuestSignal(s32 sig, const Siginfo* info, const Ucontext* context
         rip = context->uc_mcontext.mc_rip;
     }
 #endif
+    static std::set<std::pair<s32, u64>> repeated;
     std::scoped_lock lk{mutex};
-    if (lines >= 20 || !seen.emplace(sig, rip).second) {
+    if (lines >= 20) {
+        return;
+    }
+    if (!seen.emplace(sig, rip).second) {
+        if (!repeated.emplace(sig, rip).second) {
+            return;
+        }
+        ++lines;
+        LOG_WARNING(Lib_Kernel,
+                    "D1 guest fault repeats at rip={:#x} sig={} (the guest handler returned "
+                    "without fixing it)",
+                    rip, sig);
         return;
     }
     if (++lines >= 20) {

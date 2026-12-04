@@ -41,6 +41,32 @@ static bool D1CleanExit() {
     return MemoryPatcher::g_game_serial == "CUSA00219";
 }
 
+static void LogGuestFault(const EXCEPTION_RECORD& record, const Libraries::Kernel::Ucontext& ctx) {
+    static std::mutex mutex;
+    static std::set<u64> seen;
+    static int lines = 0;
+    static std::atomic<bool> capped{false};
+    if (capped.load(std::memory_order_relaxed)) {
+        return;
+    }
+    const auto& mc = ctx.uc_mcontext;
+    std::scoped_lock lk{mutex};
+    if (lines >= 20 || !seen.emplace(mc.mc_rip).second) {
+        return;
+    }
+    if (++lines >= 20) {
+        capped.store(true, std::memory_order_relaxed);
+    }
+    const u64 kind = record.NumberParameters > 0 ? record.ExceptionInformation[0] : ~0ull;
+    const char* access = kind == 0 ? "read" : kind == 1 ? "write" : kind == 8 ? "exec" : "unknown";
+    const u64 data_address = record.NumberParameters > 1 ? record.ExceptionInformation[1] : 0;
+    LOG_WARNING(Debug,
+                "D1 guest fault: rip={:#x} access={} addr={:#x} rax={:#x} rbx={:#x} rcx={:#x} "
+                "rdx={:#x} rsi={:#x} rdi={:#x} rbp={:#x} rsp={:#x} r12={:#x} r13={:#x} r15={:#x}",
+                mc.mc_rip, access, data_address, mc.mc_rax, mc.mc_rbx, mc.mc_rcx, mc.mc_rdx,
+                mc.mc_rsi, mc.mc_rdi, mc.mc_rbp, mc.mc_rsp, mc.mc_r12, mc.mc_r13, mc.mc_r15);
+}
+
 static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     using namespace Libraries::Kernel;
     const auto* signals = Signals::Instance();

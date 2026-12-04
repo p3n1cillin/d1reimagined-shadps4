@@ -1,8 +1,11 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
+#include <set>
 #include <fmt/format.h>
 #include "common/arch.h"
 #include "common/assert.h"
@@ -172,6 +175,10 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
     }
 
     if (guest_info._si_signo != 0) {
+        if (code == EXCEPTION_ACCESS_VIOLATION && g_curthread) {
+            // D1: the real data address and registers, before the guest handler runs
+            LogGuestFault(*pExp->ExceptionRecord, guest_context);
+        }
         if (g_curthread &&
             g_curthread->DispatchSignal(guest_info._si_signo, &guest_info, &guest_context)) {
             return EXCEPTION_CONTINUE_EXECUTION;

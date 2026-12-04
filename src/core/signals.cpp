@@ -171,7 +171,7 @@ static bool ReadGuestBytes(u64 address, u8* out, size_t size) {
 }
 
 static void DumpGuestMemory(const std::string& label, u64 address, size_t size) {
-    u8 bytes[0x40];
+    u8 bytes[0x80];
     if (size > sizeof(bytes) || !ReadGuestBytes(address, bytes, size)) {
         LOG_WARNING(Debug, "D1 guest fault dump: {} @{:#x}: unreadable", label, address);
         return;
@@ -188,7 +188,7 @@ static void DumpGuestMemory(const std::string& label, u64 address, size_t size) 
 // +0x18000; both read from that build's disassembly of 0x4cd6a0), rsi = the faulting entry, r13 =
 // the flush's index array. Meaningful only at that rip; other faults dump whatever these registers
 // point at.
-static void DumpGuestFaultMemory(const Libraries::Kernel::Mcontext& mc) {
+static void DumpGuestFaultMemoryOldSite(const Libraries::Kernel::Mcontext& mc) {
     const u64 block = mc.mc_rdx + mc.mc_rcx;
     DumpGuestMemory("block n-1", block - 0x40, 0x40);
     DumpGuestMemory("block n", block, 0x40);
@@ -204,6 +204,80 @@ static void DumpGuestFaultMemory(const Libraries::Kernel::Mcontext& mc) {
     }
     DumpGuestMemory("rsi", mc.mc_rsi, 0x40);
     DumpGuestMemory("r13", mc.mc_r13, 0x40);
+}
+
+static u64 GuestEbootBase() {
+    auto* linker = Common::Singleton<Core::Linker>::Instance();
+    const Core::Module* eboot = linker ? linker->GetModule(0) : nullptr;
+    return eboot ? eboot->GetBaseAddress() : 0;
+}
+
+static std::string GuestAddressLabel(u64 address, u64 base) {
+    const auto* eboot = Common::Singleton<Core::Linker>::Instance()->GetModule(0);
+    if (base != 0 && eboot != nullptr && address >= base &&
+        address < base + eboot->aligned_base_size) {
+        return fmt::format("eboot+{:#x}", address - base);
+    }
+    return fmt::format("{:#x}", address);
+}
+
+// Walks the rbp chain of the faulting thread: [rbp+8] = return address, [rbp] = next rbp. Stops on
+// unreadable memory, a non-increasing rbp, or (when the initial rbp lies inside the host thread's
+// stack) an rbp outside it.
+static void DumpGuestRbpChain(const Libraries::Kernel::Mcontext& mc, u64 base) {
+    const auto* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const u64 stack_lo = reinterpret_cast<u64>(tib->StackLimit);
+    const u64 stack_hi = reinterpret_cast<u64>(tib->StackBase);
+    const bool bounded = mc.mc_rbp >= stack_lo && mc.mc_rbp < stack_hi;
+    u64 rbp = mc.mc_rbp;
+    for (int frame = 0; frame < 12; frame++) {
+        if (bounded && (rbp < stack_lo || rbp + 16 > stack_hi)) {
+            LOG_WARNING(Debug, "D1 guest fault dump: frame {} stop: rbp={:#x} outside stack", frame,
+                        rbp);
+            return;
+        }
+        u64 pair[2]{};
+        if (!ReadGuestBytes(rbp, reinterpret_cast<u8*>(pair), sizeof(pair))) {
+            LOG_WARNING(Debug, "D1 guest fault dump: frame {} stop: rbp={:#x} unreadable", frame,
+                        rbp);
+            return;
+        }
+        LOG_WARNING(Debug, "D1 guest fault dump: frame {} ret={} rbp={:#x}", frame,
+                    GuestAddressLabel(pair[1], base), rbp);
+        if (pair[0] <= rbp) {
+            return;
+        }
+        rbp = pair[0];
+    }
+}
+
+// Site-aware fault dump, keyed on the eboot-relative rip (build 56578).
+static void DumpGuestFaultMemory(const Libraries::Kernel::Mcontext& mc) {
+    const u64 base = GuestEbootBase();
+    const u64 rel = base != 0 ? mc.mc_rip - base : ~0ull;
+    if (rel == 0x4cd7ea) {
+        DumpGuestFaultMemoryOldSite(mc);
+    } else if (rel == 0x20f30c) {
+        // physics:linearcast job at 0x20f2d0: rdi = job arg, rbx = [rdi] = the input block.
+        DumpGuestMemory("job arg", mc.mc_rdi, 0x40);
+        DumpGuestMemory("input block", mc.mc_rbx, 0x80);
+        DumpGuestMemory("input block-0x80", mc.mc_rbx - 0x80, 0x80);
+        DumpGuestMemory("input block+0x80", mc.mc_rbx + 0x80, 0x80);
+        u64 extra = 0;
+        if (ReadGuestBytes(mc.mc_rdi + 0x40, reinterpret_cast<u8*>(&extra), sizeof(extra))) {
+            LOG_WARNING(Debug, "D1 guest fault dump: job arg+0x40 @{:#x}: {:#x}", mc.mc_rdi + 0x40,
+                        extra);
+        } else {
+            LOG_WARNING(Debug, "D1 guest fault dump: job arg+0x40 @{:#x}: unreadable",
+                        mc.mc_rdi + 0x40);
+        }
+    } else {
+        DumpGuestMemory("rdi", mc.mc_rdi, 0x40);
+        DumpGuestMemory("rsi", mc.mc_rsi, 0x40);
+        DumpGuestMemory("rbx", mc.mc_rbx, 0x40);
+        DumpGuestMemory("rdx", mc.mc_rdx, 0x40);
+    }
+    DumpGuestRbpChain(mc, base);
 }
 
 // Producer of the deferred-command queue in build 56578 (eboot-relative): 0x4d12b0 up to the

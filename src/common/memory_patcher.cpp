@@ -8,6 +8,7 @@
 #include <string>
 #include <nlohmann/json.hpp>
 #include <pugixml.hpp>
+#include "common/d1_serials.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/path_util.h"
@@ -269,6 +270,22 @@ void OnGameLoaded() {
                 if (std::find(serials.begin(), serials.end(), g_game_serial) != serials.end()) {
                     game_patch_file = repo.path() / filename;
                     break;
+                }
+            }
+            if (game_patch_file.empty() && Core::IsDestiny1Serial(g_game_serial)) {
+                // D1: a known Destiny 1 title id with no entry of its own uses the patch file
+                // listed for another known Destiny 1 title id. ApplyPatchesFromXML still requires
+                // the file's AppElf to match, and APP_VER for the byte patches.
+                for (auto const& [filename, serials] : available_patches.items()) {
+                    const bool listed = std::any_of(
+                        serials.begin(), serials.end(), [](const nlohmann::json& serial) {
+                            return serial.is_string() &&
+                                   Core::IsDestiny1Serial(serial.get<std::string>());
+                        });
+                    if (listed) {
+                        game_patch_file = repo.path() / filename;
+                        break;
+                    }
                 }
             }
             if (std::filesystem::exists(game_patch_file)) {

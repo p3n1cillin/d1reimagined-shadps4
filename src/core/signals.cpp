@@ -6,6 +6,7 @@
 #include <fmt/format.h>
 #include "common/arch.h"
 #include "common/assert.h"
+#include "common/d1_serials.h"
 #include "common/decoder.h"
 #include "common/memory_patcher.h"
 #include "common/signal_context.h"
@@ -38,7 +39,7 @@ static bool D1CleanExit() {
     if (v != nullptr && *v != '\0') {
         return std::strcmp(v, "0") != 0;
     }
-    return MemoryPatcher::g_game_serial == "CUSA00219";
+    return Core::IsDestiny1Serial(MemoryPatcher::g_game_serial);
 }
 
 static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {

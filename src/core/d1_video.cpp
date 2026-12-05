@@ -14,6 +14,7 @@
 #include <SDL3/SDL_events.h>
 #include <imgui.h>
 
+#include "common/d1_serials.h"
 #include "common/logging/log.h"
 #include "common/memory_patcher.h"
 #include "common/path_util.h"
@@ -105,7 +106,7 @@ bool Matches56578() {
     constexpr std::array<u8, 11> display = {0x41, 0xC7, 0x85, 0xF8, 0x28, 0, 0, 0x80, 0x07, 0, 0};
     constexpr std::array<u8, 6> jump = {0x81, 0xCA, 0xFF, 0x03, 0, 0};
     const auto base = MemoryPatcher::g_eboot_address;
-    return MemoryPatcher::g_game_serial == "CUSA00219" &&
+    return Core::IsDestiny1Serial(MemoryPatcher::g_game_serial) &&
            MemoryPatcher::g_eboot_image_size > 0x18DEC70 &&
            std::memcmp(reinterpret_cast<void*>(base + 0x7E40CF), display.data(), 7) == 0 &&
            std::memcmp(reinterpret_cast<void*>(base + 0x6F5A32), jump.data(), jump.size()) == 0;

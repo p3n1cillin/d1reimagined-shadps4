@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "common/d1_serials.h"
 #include "common/logging/log.h"
 #include "common/memory_patcher.h"
 #include "core/cpu_patches.h"
@@ -75,7 +76,7 @@ void PS4_SYSV_ABI OnHitch(D1DetourRegisters* regs, u64) {
 
 void Install() {
     const char* v = std::getenv("D1_HITCH_HALT");
-    if (v == nullptr || *v == '\0' || MemoryPatcher::g_game_serial != "CUSA00219") {
+    if (v == nullptr || *v == '\0' || !Core::IsDestiny1Serial(MemoryPatcher::g_game_serial)) {
         return;
     }
     g_skip_halt = std::strcmp(v, "0") == 0;

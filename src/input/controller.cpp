@@ -10,6 +10,7 @@
 
 #include <SDL3/SDL.h>
 
+#include "common/d1_serials.h"
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
@@ -279,7 +280,8 @@ static bool D1KeepKeyboardPad() {
     if (const char* v = std::getenv("D1_PAD_KEEP_KEYBOARD"); v != nullptr && *v != '\0') {
         return std::strcmp(v, "0") != 0;
     }
-    return Common::ElfInfo::Instance().GameSerial() == "CUSA00219" && D1PcLayout::Enabled();
+    return Core::IsDestiny1Serial(Common::ElfInfo::Instance().GameSerial()) &&
+           D1PcLayout::Enabled();
 }
 
 void GameControllers::TryOpenSDLControllers() {

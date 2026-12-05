@@ -30,6 +30,7 @@
 #include <cstring>
 #include <thread>
 
+#include "common/d1_serials.h"
 #include "common/logging/log.h"
 #include "common/memory_patcher.h"
 #include "core/cpu_patches.h"
@@ -768,7 +769,8 @@ u32 VblankOverride() {
     // The presenter starts before patches are installed. D1 Video needs headroom for every live
     // choice; its game cadence still limits presentation. D1_VIDEO=0 retains the env-only mode.
     const char* video = std::getenv("D1_VIDEO");
-    if (MemoryPatcher::g_game_serial == "CUSA00219" && !(video && std::strcmp(video, "0") == 0)) {
+    if (Core::IsDestiny1Serial(MemoryPatcher::g_game_serial) &&
+        !(video && std::strcmp(video, "0") == 0)) {
         return 500;
     }
     // The vblank at the target rate (500 uncapped): fast enough never to hold the rate back,

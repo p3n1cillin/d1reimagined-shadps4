@@ -18,6 +18,7 @@
 #include "SDL3/SDL_events.h"
 #include "SDL3/SDL_timer.h"
 
+#include "common/d1_serials.h"
 #include "common/elf_info.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -361,7 +362,7 @@ void ParseInputConfig(const std::string game_id = "") {
     std::string game_id_or_default =
         EmulatorSettings.IsUseUnifiedInputConfig() ? "default" : game_id;
     auto config_file = GetInputConfigFile(game_id_or_default);
-    if (game_id == "CUSA00219" && D1PcLayout::Enabled()) {
+    if (Core::IsDestiny1Serial(game_id) && D1PcLayout::Enabled()) {
         // D1: D1_PC_LAYOUT=1 reads the PC layout, written from the built-in one when missing or
         // when it is an unedited copy of an earlier built-in layout.
         config_file = config_file.parent_path() / D1PcLayout::FileName;

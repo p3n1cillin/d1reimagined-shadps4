@@ -12,8 +12,8 @@
 
 namespace Core {
 
-/// D1: the Destiny 1 PS4 title ids the D1 behaviour (frame rate, stability, video, signals, input
-/// layout, patches) applies to: CUSA00219 (US and Asia English), CUSA00568 (Europe; its update
+/// D1: the known Destiny 1 PS4 title ids, candidates for the D1 behaviour (frame rate, stability,
+/// video, signals, input layout, patches; what really decides it is below): CUSA00219 (US and Asia English), CUSA00568 (Europe; its update
 /// 01.33 executable is byte-identical to the US one, per a tester's dump report) and CUSA01000
 /// (Japan, content id JP9200-CUSA01000_00-DESTINYTHEGAME01; its executable is not yet compared).
 ///

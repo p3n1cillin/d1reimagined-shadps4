@@ -769,6 +769,8 @@ u32 VblankOverride() {
     // The presenter starts before patches are installed. D1 Video needs headroom for every live
     // choice; its game cadence still limits presentation. D1_VIDEO=0 retains the env-only mode.
     const char* video = std::getenv("D1_VIDEO");
+    // This runs before the executable is loaded, so it cannot check the build signature: it trusts
+    // the title id alone (only a vblank rate; D1 Video's own Install checks the signature).
     if (Core::IsDestiny1Serial(MemoryPatcher::g_game_serial) &&
         !(video && std::strcmp(video, "0") == 0)) {
         return 500;

@@ -76,7 +76,7 @@ void PS4_SYSV_ABI OnHitch(D1DetourRegisters* regs, u64) {
 
 void Install() {
     const char* v = std::getenv("D1_HITCH_HALT");
-    if (v == nullptr || *v == '\0' || !Core::IsDestiny1Serial(MemoryPatcher::g_game_serial)) {
+    if (v == nullptr || *v == '\0' || !Core::IsSupportedD1Build()) {
         return;
     }
     g_skip_halt = std::strcmp(v, "0") == 0;

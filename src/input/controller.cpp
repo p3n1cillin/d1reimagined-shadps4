@@ -280,8 +280,7 @@ static bool D1KeepKeyboardPad() {
     if (const char* v = std::getenv("D1_PAD_KEEP_KEYBOARD"); v != nullptr && *v != '\0') {
         return std::strcmp(v, "0") != 0;
     }
-    return Core::IsDestiny1Serial(Common::ElfInfo::Instance().GameSerial()) &&
-           D1PcLayout::Enabled();
+    return Core::IsSupportedD1Build() && D1PcLayout::Enabled();
 }
 
 void GameControllers::TryOpenSDLControllers() {

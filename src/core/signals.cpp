@@ -39,7 +39,7 @@ static bool D1CleanExit() {
     if (v != nullptr && *v != '\0') {
         return std::strcmp(v, "0") != 0;
     }
-    return Core::IsDestiny1Serial(MemoryPatcher::g_game_serial);
+    return Core::IsSupportedD1Build();
 }
 
 static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {

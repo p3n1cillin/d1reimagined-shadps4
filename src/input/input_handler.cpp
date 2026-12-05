@@ -362,6 +362,8 @@ void ParseInputConfig(const std::string game_id = "") {
     std::string game_id_or_default =
         EmulatorSettings.IsUseUnifiedInputConfig() ? "default" : game_id;
     auto config_file = GetInputConfigFile(game_id_or_default);
+    // The window parses this before the executable is loaded, so the build signature cannot be
+    // checked here: the title id alone selects the key layout file.
     if (Core::IsDestiny1Serial(game_id) && D1PcLayout::Enabled()) {
         // D1: D1_PC_LAYOUT=1 reads the PC layout, written from the built-in one when missing or
         // when it is an unedited copy of an earlier built-in layout.

@@ -101,15 +101,9 @@ void Write(u64 va, T value) {
     std::memcpy(reinterpret_cast<void*>(MemoryPatcher::g_eboot_address + va), &value, sizeof(T));
 }
 
-// The exact 56578 instructions also serve as a build guard. No offsets from 01.29 are used.
+// The exact 56578 instructions also serve as a build guard (Core::D1Build56578Signature).
 bool Matches56578() {
-    constexpr std::array<u8, 11> display = {0x41, 0xC7, 0x85, 0xF8, 0x28, 0, 0, 0x80, 0x07, 0, 0};
-    constexpr std::array<u8, 6> jump = {0x81, 0xCA, 0xFF, 0x03, 0, 0};
-    const auto base = MemoryPatcher::g_eboot_address;
-    return Core::IsDestiny1Serial(MemoryPatcher::g_game_serial) &&
-           MemoryPatcher::g_eboot_image_size > 0x18DEC70 &&
-           std::memcmp(reinterpret_cast<void*>(base + 0x7E40CF), display.data(), 7) == 0 &&
-           std::memcmp(reinterpret_cast<void*>(base + 0x6F5A32), jump.data(), jump.size()) == 0;
+    return Core::IsDestiny1Serial(MemoryPatcher::g_game_serial) && Core::D1Build56578Signature();
 }
 
 void ApplyResolution(const Resolution& res) {

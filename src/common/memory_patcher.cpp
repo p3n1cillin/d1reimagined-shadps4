@@ -272,10 +272,11 @@ void OnGameLoaded() {
                     break;
                 }
             }
-            if (game_patch_file.empty() && Core::IsDestiny1Serial(g_game_serial)) {
+            if (game_patch_file.empty() && Core::IsSupportedD1Build()) {
                 // D1: a known Destiny 1 title id with no entry of its own uses the patch file
                 // listed for another known Destiny 1 title id. ApplyPatchesFromXML still requires
-                // the file's AppElf to match, and APP_VER for the byte patches.
+                // the file's AppElf to match, and APP_VER for the byte patches. This runs after the
+                // executable is loaded, so IsSupportedD1Build has checked the 56578 signature.
                 for (auto const& [filename, serials] : available_patches.items()) {
                     const bool listed = std::any_of(
                         serials.begin(), serials.end(), [](const nlohmann::json& serial) {

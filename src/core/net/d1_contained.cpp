@@ -9,6 +9,7 @@
 #include <cctype>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <mutex>
@@ -105,7 +106,7 @@ void Emit(LogLevel level, const std::string& message) {
 
 std::optional<std::string> Getenv(const char* name) {
     const char* value = std::getenv(name);
-    if (value == nullptr || *value == '\0') {
+    if (value == nullptr) {
         return std::nullopt;
     }
     return std::string(value);
@@ -117,18 +118,27 @@ Config LoadFromEnvironment() {
     const auto hosts_path = Getenv("D1_NET_HOSTS");
     std::optional<std::string> hosts_text;
     if (contained && hosts_path) {
-        constexpr std::streamsize MaxHostsBytes = 1 << 20;
-        std::ifstream file(*hosts_path, std::ios::binary);
-        if (file) {
-            std::string text(std::istreambuf_iterator<char>(file), {});
-            if (!file.bad() && static_cast<std::streamsize>(text.size()) <= MaxHostsBytes) {
-                hosts_text = std::move(text);
+        std::error_code size_error;
+        const auto size =
+            std::filesystem::file_size(std::filesystem::path(*hosts_path), size_error);
+        if (!size_error && size <= MaxHostsFileBytes) {
+            std::ifstream file(std::filesystem::path(*hosts_path), std::ios::binary);
+            if (file) {
+                std::string text(std::istreambuf_iterator<char>(file), {});
+                if (!file.bad()) {
+                    hosts_text = std::move(text);
+                }
             }
         }
     }
     Config config = BuildConfig(contained, guest_ip, hosts_path.has_value(), hosts_text);
     if (config.mode == Mode::Contained) {
         Emit(LogLevel::Info, StartupMessage(config));
+        if (config.ignored_hosts_lines != 0) {
+            Emit(LogLevel::Warning,
+                 "D1 contained network: " + std::to_string(config.ignored_hosts_lines) +
+                     " lines ignored in D1_NET_HOSTS");
+        }
     } else if (config.mode == Mode::FailClosed) {
         Emit(LogLevel::Error,
              "D1 contained network: " + config.error + "; refusing all network traffic");
@@ -175,9 +185,19 @@ std::string FormatIpv4(u32 address) {
            std::to_string((address >> 8) & 255) + '.' + std::to_string(address & 255);
 }
 
-std::vector<std::string> ParseHostsFile(std::string_view text) {
+std::vector<std::string> ParseHostsFile(std::string_view text, size_t* ignored) {
     std::vector<std::string> names;
     std::unordered_set<std::string> seen;
+    size_t ignored_lines = 0;
+    if (text.substr(0, 3) == "\xEF\xBB\xBF") {
+        text.remove_prefix(3);
+    }
+    const auto usable_name = [](const std::string& name) {
+        return !name.empty() && name.size() <= 253 &&
+               std::all_of(name.begin(), name.end(), [](unsigned char c) {
+                   return std::isalnum(c) || c == '.' || c == '-' || c == '_';
+               });
+    };
     size_t pos = 0;
     while (pos <= text.size()) {
         size_t end = text.find('\n', pos);
@@ -190,9 +210,14 @@ std::vector<std::string> ParseHostsFile(std::string_view text) {
             line = line.substr(0, hash);
         }
         bool first = true;
+        bool bad = false;
+        size_t line_names = 0;
         while (true) {
             line = Trim(line);
             if (line.empty()) {
+                if (!first && line_names == 0) {
+                    bad = true; // an address and no name
+                }
                 break;
             }
             size_t token_end = 0;
@@ -205,15 +230,27 @@ std::vector<std::string> ParseHostsFile(std::string_view text) {
             if (first) {
                 first = false;
                 if (!ParseIpv4(token)) {
+                    bad = true;
                     break;
                 }
                 continue;
             }
             std::string name = NormalizeName(token);
-            if (!name.empty() && name != "localhost" && seen.insert(name).second) {
+            if (!usable_name(name)) {
+                bad = true;
+                continue;
+            }
+            ++line_names;
+            if (name != "localhost" && seen.insert(name).second) {
                 names.push_back(std::move(name));
             }
         }
+        if (bad) {
+            ++ignored_lines;
+        }
+    }
+    if (ignored != nullptr) {
+        *ignored = ignored_lines;
     }
     return names;
 }
@@ -232,8 +269,8 @@ Config BuildConfig(const std::optional<std::string>& contained,
                    const std::optional<std::string>& guest_ip, bool hosts_set,
                    const std::optional<std::string>& hosts_text) {
     Config config;
-    if (!contained || Trim(*contained).empty()) {
-        return config;
+    if (!contained) {
+        return config; // not set at all: off. Set but blank is an error.
     }
     config.mode = Mode::FailClosed;
     const auto relay = ParseIpv4(Trim(*contained));
@@ -257,7 +294,7 @@ Config BuildConfig(const std::optional<std::string>& contained,
     config.guest = *guest;
     config.bind = BindAddressFor(*relay);
     if (hosts_text) {
-        for (std::string& name : ParseHostsFile(*hosts_text)) {
+        for (std::string& name : ParseHostsFile(*hosts_text, &config.ignored_hosts_lines)) {
             config.names.insert(std::move(name));
         }
     }
@@ -353,23 +390,51 @@ std::optional<std::string> UrlHost(std::string_view url) {
         url.remove_prefix(scheme + 3);
     }
     url = url.substr(0, url.find_first_of("/?#"));
-    if (const size_t at = url.rfind('@'); at != std::string_view::npos) {
-        url.remove_prefix(at + 1);
-    }
+    const auto digits = [](std::string_view s) {
+        return !s.empty() && s.size() <= 5 &&
+               std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+    };
     if (!url.empty() && url.front() == '[') {
+        // Only the loopback form: [::1] with an optional port.
         const size_t close = url.find(']');
-        if (close == std::string_view::npos) {
+        if (close == std::string_view::npos || url.substr(1, close - 1) != "::1") {
             return std::nullopt;
         }
-        return std::string(url.substr(1, close - 1));
+        const std::string_view rest = url.substr(close + 1);
+        if (!rest.empty() && (rest.front() != ':' || !digits(rest.substr(1)))) {
+            return std::nullopt;
+        }
+        return std::string("::1");
     }
-    if (const size_t colon = url.rfind(':'); colon != std::string_view::npos) {
+    if (const size_t colon = url.find(':'); colon != std::string_view::npos) {
+        if (!digits(url.substr(colon + 1))) {
+            return std::nullopt;
+        }
         url = url.substr(0, colon);
     }
-    if (url.empty()) {
+    // Anything else (userinfo, backslash, percent, blanks, control characters) is a URL the
+    // client could read differently from this check.
+    const auto allowed = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '.' || c == '-';
+    };
+    if (url.empty() || !std::all_of(url.begin(), url.end(), allowed)) {
         return std::nullopt;
     }
     return std::string(url);
+}
+
+bool SocketKindAllowed(int family, int type, int protocol) {
+    if (family != AF_INET && family != AF_INET6) {
+        return false;
+    }
+    if (type == SOCK_STREAM) {
+        return protocol == 0 || protocol == IPPROTO_TCP;
+    }
+    if (type == SOCK_DGRAM) {
+        return protocol == 0 || protocol == IPPROTO_UDP;
+    }
+    return false;
 }
 
 std::optional<std::string> EmulatorConnectAddress(const Config& config, std::string_view host) {
@@ -476,14 +541,24 @@ void NoteRefused(const std::string& key) {
     if (!Enabled()) {
         return;
     }
+    // The key can come from the guest or a URL: no control characters, bounded length.
+    std::string clean = key.substr(0, MaxRefusalKeyChars);
+    for (char& c : clean) {
+        if (static_cast<unsigned char>(c) < 0x20 || c == 0x7f) {
+            c = '?';
+        }
+    }
+    if (key.size() > MaxRefusalKeyChars) {
+        clean += "...";
+    }
     RefusalAction action;
     {
         Shared& s = State();
         std::scoped_lock lock{s.mutex};
-        action = s.tracker.Note(key);
+        action = s.tracker.Note(clean);
     }
     if (action == RefusalAction::Log) {
-        Emit(LogLevel::Warning, "D1 contained network: refused " + key);
+        Emit(LogLevel::Warning, "D1 contained network: refused " + clean);
     } else if (action == RefusalAction::LogOverflowNotice) {
         Emit(LogLevel::Warning, "D1 contained network: more refused destinations not shown");
     }

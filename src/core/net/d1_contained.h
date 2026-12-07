@@ -28,7 +28,7 @@
 namespace Core::Net::D1Contained {
 
 enum class Mode {
-    Off, // D1_NET_CONTAINED unset: nothing changes
+    Off, // D1_NET_CONTAINED not set at all: nothing changes
     Contained,
     FailClosed, // set but invalid: everything is refused
 };
@@ -40,6 +40,7 @@ struct Config {
     u32 bind = 0;  // G: where guest binds go on the host
     std::unordered_set<std::string> names;
     std::string error; // why FailClosed
+    size_t ignored_hosts_lines = 0; // D1_NET_HOSTS lines that could not be used
 };
 
 inline constexpr u32 LoopbackAddress = 0x7f000001;
@@ -48,8 +49,14 @@ inline constexpr const char* DefaultGuestAddress = "10.77.0.2";
 std::optional<u32> ParseIpv4(std::string_view text);
 std::string FormatIpv4(u32 address);
 
-// "IP name [name...]" lines, # comments. Names are lower case, without a trailing dot, once each.
-std::vector<std::string> ParseHostsFile(std::string_view text);
+// "IP name [name...]" lines, # comments, an optional UTF-8 BOM. Names are lower case, without a
+// trailing dot, once each. A line whose address or a name cannot be used counts in *ignored.
+std::vector<std::string> ParseHostsFile(std::string_view text, size_t* ignored = nullptr);
+
+inline constexpr size_t MaxHostsFileBytes = 1 << 20;
+
+// Only TCP streams and UDP datagrams may be created; raw sockets and ICMP never.
+bool SocketKindAllowed(int family, int type, int protocol);
 
 // The third loopback address for guest binds: B's last octet changed to .1, or to .3 or .4 when
 // that would be 127.0.0.1 or B itself.
@@ -99,6 +106,7 @@ private:
     bool overflow_noted_ = false;
 };
 inline constexpr size_t MaxRefusalsLogged = 64;
+inline constexpr size_t MaxRefusalKeyChars = 200;
 
 enum class LogLevel { Info, Warning, Error };
 using LogSink = void (*)(LogLevel level, const std::string& message);
@@ -130,6 +138,11 @@ bool ContainHttpClient(Client& client, std::string_view base_url) {
     }
     client.set_hostname_addr_map({{*host, *address}});
     client.set_follow_location(false); // a redirect could name another host
+    // The host the client will resolve must be exactly the key of the map.
+    if (client.host() != *host) {
+        NoteRefused("url:" + std::string(*host) + " (client host differs)");
+        return false;
+    }
     return true;
 }
 

@@ -908,9 +908,9 @@ NetResult SocketSetHostOption(s32 id, int level, int name, const void* value, so
     }
     // D1 FORK-LOCAL: a multicast join or interface choice would put packets on a real adapter.
     if (D1Contained::Enabled() && (level == IPPROTO_IP || level == IPPROTO_IPV6) &&
-        (name == IP_ADD_MEMBERSHIP || name == IP_MULTICAST_IF || name == IPV6_JOIN_GROUP ||
-         name == IPV6_MULTICAST_IF)) {
-        D1Contained::NoteRefused("multicast socket option");
+        (name == IP_ADD_MEMBERSHIP || name == IP_MULTICAST_IF || name == IP_HDRINCL ||
+         name == IPV6_JOIN_GROUP || name == IPV6_MULTICAST_IF)) {
+        D1Contained::NoteRefused("multicast or raw-header socket option");
         return NetResult::Fail(Error::NetUnreach);
     }
     return FromError(setsockopt(s->native, level, name, static_cast<const char*>(value), len) == 0

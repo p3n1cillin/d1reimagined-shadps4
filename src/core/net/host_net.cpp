@@ -252,6 +252,14 @@ bool ConfigureSocket(NativeSocket s, int type) {
 }
 
 NativeSocket CreateSocket(int family, int type, int protocol, Error* error) {
+    // D1 FORK-LOCAL: contained network creates only TCP and UDP sockets, never raw or ICMP.
+    if (D1Contained::Active().mode != D1Contained::Mode::Off &&
+        !D1Contained::SocketKindAllowed(family, type, protocol)) {
+        D1Contained::NoteRefused("socket family " + std::to_string(family) + " type " +
+                                 std::to_string(type) + " protocol " + std::to_string(protocol));
+        *error = Error::ProtoNoSupport;
+        return InvalidSocket;
+    }
 #ifdef _WIN32
     NativeSocket s = WSASocketW(family, type, protocol, nullptr, 0,
                                 WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
@@ -359,22 +367,9 @@ namespace {
 std::mutex g_bound_any_mutex;
 std::unordered_set<NativeSocket> g_bound_any;
 
-void RememberBoundAny(NativeSocket s) {
-    std::scoped_lock lock{g_bound_any_mutex};
-    g_bound_any.insert(s);
-}
-
 bool IsBoundAny(NativeSocket s) {
     std::scoped_lock lock{g_bound_any_mutex};
     return g_bound_any.contains(s);
-}
-
-void ForgetBoundAny(NativeSocket s) {
-    if (D1Contained::Active().mode != D1Contained::Mode::Contained) {
-        return;
-    }
-    std::scoped_lock lock{g_bound_any_mutex};
-    g_bound_any.erase(s);
 }
 
 // A socket that was never bound would send from whatever address the host picks.
@@ -420,7 +415,13 @@ void CloseSocket(NativeSocket s) {
     if (s == InvalidSocket) {
         return;
     }
-    ForgetBoundAny(s);
+    // D1 FORK-LOCAL: the entry goes under the lock that also covers the close, so a handle the
+    // system reuses straight away finds no stale entry.
+    std::unique_lock<std::mutex> lock{g_bound_any_mutex, std::defer_lock};
+    if (D1Contained::Active().mode == D1Contained::Mode::Contained) {
+        lock.lock();
+        g_bound_any.erase(s);
+    }
 #ifdef _WIN32
     closesocket(s);
 #else
@@ -486,11 +487,17 @@ Error Bind(NativeSocket s, const sockaddr* addr, socklen_t len) {
             return Error::AddrNotAvail;
         }
         const bool any = reinterpret_cast<const sockaddr_in*>(addr)->sin_addr.s_addr == 0;
+        // One lock around the bind and the record, so a reused handle never inherits an entry.
+        std::scoped_lock lock{g_bound_any_mutex};
         const Error e = bind(s, reinterpret_cast<const sockaddr*>(&mapped), mapped_len) == 0
                             ? Error::Ok
                             : LastError();
-        if (e == Error::Ok && any) {
-            RememberBoundAny(s);
+        if (e == Error::Ok) {
+            if (any) {
+                g_bound_any.insert(s);
+            } else {
+                g_bound_any.erase(s);
+            }
         }
         return e;
     }

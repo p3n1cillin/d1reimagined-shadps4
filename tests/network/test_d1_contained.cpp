@@ -100,8 +100,48 @@ TEST(D1ContainedRules, BindAddressIsAThirdLoopbackAddress) {
 
 TEST(D1ContainedConfig, UnsetIsOff) {
     EXPECT_EQ(BuildConfig(std::nullopt, std::nullopt, false, std::nullopt).mode, Mode::Off);
-    EXPECT_EQ(BuildConfig("", "10.1.1.1", true, std::nullopt).mode, Mode::Off);
     EXPECT_EQ(BuildConfig(std::nullopt, "garbage", true, std::nullopt).mode, Mode::Off);
+}
+
+TEST(D1ContainedConfig, SetButBlankFailsClosed) {
+    for (const char* blank : {"", " ", "   ", "\t", " \t \r\n"}) {
+        const Config c = BuildConfig(blank, "192.0.2.10", false, std::nullopt);
+        EXPECT_EQ(c.mode, Mode::FailClosed) << "[" << blank << "]";
+        EXPECT_FALSE(c.error.empty());
+    }
+}
+
+TEST(D1ContainedSocketKinds, OnlyTcpAndUdp) {
+    EXPECT_TRUE(SocketKindAllowed(AF_INET, SOCK_STREAM, 0));
+    EXPECT_TRUE(SocketKindAllowed(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    EXPECT_TRUE(SocketKindAllowed(AF_INET, SOCK_DGRAM, 0));
+    EXPECT_TRUE(SocketKindAllowed(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+    EXPECT_FALSE(SocketKindAllowed(AF_INET, SOCK_RAW, 0));
+    EXPECT_FALSE(SocketKindAllowed(AF_INET, SOCK_RAW, IPPROTO_ICMP));
+    EXPECT_FALSE(SocketKindAllowed(AF_INET, SOCK_RAW, IPPROTO_RAW));
+    EXPECT_FALSE(SocketKindAllowed(AF_INET, SOCK_DGRAM, IPPROTO_ICMP));
+    EXPECT_FALSE(SocketKindAllowed(AF_INET, SOCK_STREAM, IPPROTO_UDP));
+    EXPECT_FALSE(SocketKindAllowed(AF_INET, SOCK_DGRAM, IPPROTO_TCP));
+    EXPECT_FALSE(SocketKindAllowed(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6));
+    EXPECT_FALSE(SocketKindAllowed(AF_UNSPEC, SOCK_STREAM, 0));
+}
+
+TEST(D1ContainedSocketKinds, HostRefusesRawWhenContainedAndFailClosed) {
+    ASSERT_TRUE(Host::Initialize());
+    for (const char* env : {"127.77.0.2", "garbage"}) {
+        const Config c = BuildConfig(env, std::nullopt, false, std::nullopt);
+        OverrideForTesting(&c);
+        Error e = Error::Ok;
+        EXPECT_EQ(Host::CreateSocket(AF_INET, SOCK_RAW, IPPROTO_ICMP, &e), Host::InvalidSocket);
+        EXPECT_EQ(e, Error::ProtoNoSupport);
+        EXPECT_EQ(Host::CreateSocket(AF_INET, SOCK_DGRAM, IPPROTO_ICMP, &e), Host::InvalidSocket);
+        EXPECT_EQ(e, Error::ProtoNoSupport);
+        const auto udp = Host::CreateSocket(AF_INET, SOCK_DGRAM, IPPROTO_UDP, &e);
+        EXPECT_NE(udp, Host::InvalidSocket);
+        Host::CloseSocket(udp);
+        EXPECT_EQ(SocketCreate(AF_INET, SOCK_RAW, 0).error, Error::ProtoNoSupport);
+        OverrideForTesting(nullptr);
+    }
 }
 
 TEST(D1ContainedConfig, ValidValues) {
@@ -111,13 +151,13 @@ TEST(D1ContainedConfig, ValidValues) {
     EXPECT_EQ(c.guest, Ip(10, 77, 0, 2));
     EXPECT_EQ(c.bind, Ip(127, 77, 0, 1));
     EXPECT_TRUE(c.names.empty());
-    const Config custom = BuildConfig("127.9.9.9", "192.168.5.5", false, std::nullopt);
+    const Config custom = BuildConfig("127.9.9.9", "198.51.100.5", false, std::nullopt);
     EXPECT_EQ(custom.mode, Mode::Contained);
-    EXPECT_EQ(custom.guest, Ip(192, 168, 5, 5));
+    EXPECT_EQ(custom.guest, Ip(198, 51, 100, 5));
 }
 
 TEST(D1ContainedConfig, InvalidRelayFailsClosed) {
-    for (const char* bad : {"garbage", "127.0.0.1", "10.0.0.1", "0.0.0.0", "127.0.0.0",
+    for (const char* bad : {"garbage", "127.0.0.1", "192.0.2.1", "0.0.0.0", "127.0.0.0",
                             "127.255.255.255", "128.0.0.2", "127.77.0", "::1", "127.77.0.2x"}) {
         const Config c = BuildConfig(bad, std::nullopt, false, std::nullopt);
         EXPECT_EQ(c.mode, Mode::FailClosed) << bad;
@@ -146,8 +186,28 @@ TEST(D1ContainedHosts, ParserFollowsTheSetupFileFormat) {
     const std::vector<std::string> expected = {"signon.example.net", "cdn.example.net",
                                                "upload.example.net", "last.example.net"};
     EXPECT_EQ(names, expected);
+    size_t ignored = 99;
+    ParseHostsFile(Hosts, &ignored);
+    EXPECT_EQ(ignored, 1u); // "not-an-ip ignored.example.net"
     EXPECT_TRUE(ParseHostsFile("").empty());
     EXPECT_TRUE(ParseHostsFile("# only a comment\n\n   \n").empty());
+}
+
+TEST(D1ContainedHosts, BomAndUnusableLines) {
+    size_t ignored = 0;
+    const auto names = ParseHostsFile("\xEF\xBB\xBF"
+                                      "127.0.0.1 first.example.net\n"
+                                      "999.0.0.1 bad-address.example.net\n"
+                                      "127.0.0.1\n"
+                                      "127.0.0.1 bad@name.example.net good.example.net\n"
+                                      "127.0.0.1 fine.example.net\n",
+                                      &ignored);
+    const std::vector<std::string> expected = {"first.example.net", "good.example.net",
+                                               "fine.example.net"};
+    EXPECT_EQ(names, expected);
+    EXPECT_EQ(ignored, 3u);
+    const Config c = BuildConfig("127.77.0.2", std::nullopt, true, "127.0.0.1 a.example.net\nx\n");
+    EXPECT_EQ(c.ignored_hosts_lines, 1u);
 }
 
 TEST(D1ContainedHosts, StartupLine) {
@@ -168,9 +228,9 @@ TEST(D1ContainedNames, Resolution) {
     EXPECT_EQ(ResolveName(c, "signon.example.net").address, Ip(10, 77, 0, 2));
     EXPECT_EQ(ResolveName(c, "localhost").kind, NameKind::Localhost);
     EXPECT_EQ(ResolveName(c, "LOCALHOST.").kind, NameKind::Localhost);
-    const auto literal = ResolveName(c, "93.184.216.34");
+    const auto literal = ResolveName(c, "203.0.113.34");
     EXPECT_EQ(literal.kind, NameKind::Literal);
-    EXPECT_EQ(literal.address, Ip(93, 184, 216, 34));
+    EXPECT_EQ(literal.address, Ip(203, 0, 113, 34));
     for (const char* other : {"www.example.com", "signon.example.net.evil.com", "localhost.evil",
                               "", "example.net", "xsignon.example.net"}) {
         EXPECT_EQ(ResolveName(c, other).kind, NameKind::Refused) << other;
@@ -203,10 +263,10 @@ TEST(D1ContainedDestination, LoopbackIsUnchanged) {
 TEST(D1ContainedDestination, EverythingElseIsRefused) {
     const Config c = Contained();
     sockaddr_in out{};
-    for (const u32 ip :
-         {Ip(8, 8, 8, 8), Ip(10, 77, 0, 3), Ip(127, 77, 0, 2), Ip(127, 77, 0, 1), Ip(127, 0, 0, 2),
-          Ip(0, 0, 0, 0), Ip(255, 255, 255, 255), Ip(224, 0, 0, 251), Ip(239, 255, 255, 250),
-          Ip(192, 168, 1, 1), Ip(169, 254, 169, 254), Ip(10, 255, 255, 255)}) {
+    for (const u32 ip : {Ip(198, 51, 100, 8), Ip(10, 77, 0, 3), Ip(127, 77, 0, 2),
+                         Ip(127, 77, 0, 1), Ip(127, 0, 0, 2), Ip(0, 0, 0, 0),
+                         Ip(255, 255, 255, 255), Ip(224, 0, 0, 251), Ip(239, 255, 255, 250),
+                         Ip(192, 168, 1, 1), Ip(169, 254, 169, 254), Ip(10, 255, 255, 255)}) {
         EXPECT_FALSE(Translate(c, V4(ip, 80), &out)) << FormatIpv4(ip);
     }
 }
@@ -244,8 +304,8 @@ TEST(D1ContainedDestination, FailClosedRefusesEverything) {
 TEST(D1ContainedDestination, OffIsPassthrough) {
     const Config off;
     sockaddr_in out{};
-    ASSERT_TRUE(Translate(off, V4(Ip(8, 8, 8, 8), 53), &out));
-    EXPECT_EQ(Host32(out), Ip(8, 8, 8, 8));
+    ASSERT_TRUE(Translate(off, V4(Ip(198, 51, 100, 8), 53), &out));
+    EXPECT_EQ(Host32(out), Ip(198, 51, 100, 8));
     sockaddr_in6 v6{};
     v6.sin6_family = AF_INET6;
     sockaddr_storage storage{};
@@ -297,9 +357,9 @@ TEST(D1ContainedSource, RelayAndBindAddressShowAsTheGuestAddress) {
     sockaddr_in loopback = V4(LoopbackAddress, 1);
     TranslateToGuest(c, reinterpret_cast<sockaddr*>(&loopback), sizeof(loopback), false);
     EXPECT_EQ(Host32(loopback), LoopbackAddress);
-    sockaddr_in other = V4(Ip(8, 8, 8, 8), 1);
+    sockaddr_in other = V4(Ip(198, 51, 100, 8), 1);
     TranslateToGuest(c, reinterpret_cast<sockaddr*>(&other), sizeof(other), false);
-    EXPECT_EQ(Host32(other), Ip(8, 8, 8, 8));
+    EXPECT_EQ(Host32(other), Ip(198, 51, 100, 8));
 }
 
 TEST(D1ContainedSource, BoundAnyShowsAsAny) {
@@ -324,28 +384,21 @@ TEST(D1ContainedEmulator, OnlyLoopbackAndNamedHostsAreReachable) {
     EXPECT_EQ(EmulatorConnectAddress(c, "signon.example.net"), "127.77.0.2");
     EXPECT_EQ(EmulatorConnectAddress(c, "Signon.Example.Net."), "127.77.0.2");
     EXPECT_EQ(EmulatorConnectAddress(c, "10.77.0.2"), "127.77.0.2");
-    for (const char* refused : {"www.example.com", "8.8.8.8", "10.77.0.3", "::2", "[2001:db8::1]",
-                                "srv.shadps4.net", ""}) {
+    for (const char* refused : {"www.example.com", "198.51.100.8", "10.77.0.3", "::2",
+                                "[2001:db8::1]", "srv.shadps4.net", ""}) {
         EXPECT_FALSE(EmulatorConnectAddress(c, refused)) << refused;
     }
     EXPECT_FALSE(EmulatorConnectAddress(Config{}, "127.0.0.1")); // Off: callers do not ask
-}
-
-TEST(D1ContainedEmulator, UrlHost) {
-    EXPECT_EQ(UrlHost("http://srv.example.net:31315"), "srv.example.net");
-    EXPECT_EQ(UrlHost("https://srv.example.net/path?q=1"), "srv.example.net");
-    EXPECT_EQ(UrlHost("http://user:pw@srv.example.net:80/x"), "srv.example.net");
-    EXPECT_EQ(UrlHost("http://[::1]:8080/x"), "::1");
-    EXPECT_EQ(UrlHost("srv.example.net:80"), "srv.example.net");
-    EXPECT_EQ(UrlHost("http://127.0.0.1"), "127.0.0.1");
-    EXPECT_FALSE(UrlHost("http://"));
-    EXPECT_FALSE(UrlHost("http://[::1"));
 }
 
 namespace {
 struct FakeClient {
     std::map<std::string, std::string> map;
     bool follow = true;
+    std::string h;
+    std::string host() const {
+        return h;
+    }
     void set_hostname_addr_map(std::map<std::string, std::string> m) {
         map = std::move(m);
     }
@@ -355,24 +408,76 @@ struct FakeClient {
 };
 } // namespace
 
+TEST(D1ContainedEmulator, UrlHost) {
+    EXPECT_EQ(UrlHost("http://srv.example.net:31315"), "srv.example.net");
+    EXPECT_EQ(UrlHost("https://srv.example.net/path?q=1"), "srv.example.net");
+    EXPECT_EQ(UrlHost("http://[::1]:8080/x"), "::1");
+    EXPECT_EQ(UrlHost("srv.example.net:80"), "srv.example.net");
+    EXPECT_EQ(UrlHost("http://127.0.0.1"), "127.0.0.1");
+    EXPECT_FALSE(UrlHost("http://"));
+    EXPECT_FALSE(UrlHost("http://[::1"));
+}
+
+TEST(D1ContainedEmulator, UrlsThatCouldBeReadTwoWaysAreRefused) {
+    for (const char* url :
+         {"http://user:placeholder@srv.example.net:80/x", "http://a@signon.example.net/",
+          "http://x\\@127.0.0.1/", "http://a@localhost/", "http://signon.example.net\\@evil/",
+          "http://signon%2eexample.net/", "http://signon.example.net%00/",
+          "http://signon.example.net /", "http://sig\tnon.example.net/",
+          "http://signon.example.net\r\n/", "http://signon_example.net/", "http://[::2]/",
+          "http://[::1]x/", "http://signon.example.net:80x/", "http://signon.example.net:/",
+          "http://signon.example.net:1:2/", "http://[fe80::1%25eth0]/", "http://-@x/",
+          "http://\xC3\xA9.example.net/"}) {
+        EXPECT_FALSE(UrlHost(url)) << url;
+    }
+}
+
+TEST(D1ContainedEmulator, RefusedUrlsNeverReachTheClientOrTheResolver) {
+    const Config c = Contained();
+    OverrideForTesting(&c);
+    for (const char* url : {"http://a@signon.example.net/", "http://x\\@127.0.0.1/",
+                            "http://a@localhost/", "http://signon.example.net%2f@x/"}) {
+        FakeClient client;
+        client.h = "signon.example.net";
+        EXPECT_FALSE(ContainHttpClient(client, url)) << url;
+        EXPECT_TRUE(client.map.empty()) << url; // nothing was configured, no connection address
+    }
+    OverrideForTesting(nullptr);
+}
+
+TEST(D1ContainedEmulator, ClientHostMustEqualTheMapKey) {
+    const Config c = Contained();
+    OverrideForTesting(&c);
+    FakeClient differs;
+    differs.h = "other.example.net";
+    EXPECT_FALSE(ContainHttpClient(differs, "http://signon.example.net/"));
+    FakeClient same;
+    same.h = "signon.example.net";
+    EXPECT_TRUE(ContainHttpClient(same, "http://signon.example.net/"));
+    OverrideForTesting(nullptr);
+}
+
 TEST(D1ContainedEmulator, HttpClientIsPointedAtTheRelay) {
     const Config c = Contained();
     OverrideForTesting(&c);
     FakeClient named;
+    named.h = "signon.example.net";
     EXPECT_TRUE(ContainHttpClient(named, "http://signon.example.net:8080"));
     EXPECT_EQ(named.map.at("signon.example.net"), "127.77.0.2");
     EXPECT_FALSE(named.follow);
     FakeClient loopback;
+    loopback.h = "127.0.0.1";
     EXPECT_TRUE(ContainHttpClient(loopback, "http://127.0.0.1:8788"));
     FakeClient outside;
+    outside.h = "www.example.com";
     EXPECT_FALSE(ContainHttpClient(outside, "https://www.example.com"));
     EXPECT_TRUE(outside.map.empty());
     OverrideForTesting(nullptr);
 }
 
 TEST(D1ContainedLog, DescribeDestinations) {
-    const sockaddr_in a = V4(Ip(93, 184, 216, 34), 443);
-    EXPECT_EQ(Describe(Sa(a), sizeof(a)), "93.184.216.34:443");
+    const sockaddr_in a = V4(Ip(203, 0, 113, 34), 443);
+    EXPECT_EQ(Describe(Sa(a), sizeof(a)), "203.0.113.34:443");
     sockaddr_in6 v6{};
     v6.sin6_family = AF_INET6;
     v6.sin6_addr = in6addr_loopback;
@@ -386,8 +491,8 @@ TEST(D1ContainedLog, DescribeDestinations) {
 
 TEST(D1ContainedLog, TrackerLogsEachDestinationOnceUpToTheLimit) {
     RefusalTracker tracker;
-    EXPECT_EQ(tracker.Note("1.1.1.1:80"), RefusalAction::Log);
-    EXPECT_EQ(tracker.Note("1.1.1.1:80"), RefusalAction::Silent);
+    EXPECT_EQ(tracker.Note("192.0.2.11:80"), RefusalAction::Log);
+    EXPECT_EQ(tracker.Note("192.0.2.11:80"), RefusalAction::Silent);
     for (size_t i = 1; i < MaxRefusalsLogged; ++i) {
         EXPECT_EQ(tracker.Note("host" + std::to_string(i)), RefusalAction::Log);
     }
@@ -420,6 +525,21 @@ TEST(D1ContainedLog, WarningsThroughTheSink) {
     EXPECT_EQ(g_logged.front().first, LogLevel::Warning);
     EXPECT_EQ(g_logged.front().second, "D1 contained network: refused sink-test-0:80");
     EXPECT_EQ(g_logged.back().second, "D1 contained network: more refused destinations not shown");
+}
+
+TEST(D1ContainedLog, RefusedKeysAreCleanedAndCapped) {
+    const Config c = Contained();
+    SetLogSink(&Capture);
+    OverrideForTesting(&c);
+    g_logged.clear();
+    NoteRefused(std::string("name evil\r\n\x1b[31m\x01 end"));
+    NoteRefused("url:" + std::string(500, 'a'));
+    SetLogSink(nullptr);
+    OverrideForTesting(nullptr);
+    ASSERT_EQ(g_logged.size(), 2u);
+    EXPECT_EQ(g_logged[0].second, "D1 contained network: refused name evil???[31m? end");
+    EXPECT_EQ(g_logged[1].second,
+              "D1 contained network: refused url:" + std::string(200 - 4, 'a') + "...");
 }
 
 TEST(D1ContainedLog, NothingIsLoggedWhenOff) {
@@ -543,7 +663,7 @@ TEST_F(D1ContainedSockets, TcpConnectToTheGuestAddressReachesTheRelay) {
 
 TEST_F(D1ContainedSockets, ConnectToAnythingElseIsRefusedBeforeItIsSent) {
     const s32 client = Guest(SOCK_STREAM);
-    for (const u32 ip : {Ip(8, 8, 8, 8), Ip(127, 77, 0, 2), Ip(192, 168, 0, 1)}) {
+    for (const u32 ip : {Ip(198, 51, 100, 8), Ip(127, 77, 0, 2), Ip(192, 168, 0, 1)}) {
         const sockaddr_in to = V4(ip, 80);
         EXPECT_EQ(SocketConnect(client, Sa(to), sizeof(to)).error, Error::NetUnreach);
     }
@@ -556,7 +676,7 @@ TEST_F(D1ContainedSockets, ConnectToAnythingElseIsRefusedBeforeItIsSent) {
 
     const s32 udp = Guest(SOCK_DGRAM);
     const char data[] = "x";
-    for (const u32 ip : {Ip(8, 8, 8, 8), Ip(224, 0, 0, 251)}) {
+    for (const u32 ip : {Ip(198, 51, 100, 8), Ip(224, 0, 0, 251)}) {
         const sockaddr_in to = V4(ip, 53);
         EXPECT_EQ(SocketSendTo(udp, data, 1, 0, false, Sa(to), sizeof(to)).error,
                   Error::NetUnreach);

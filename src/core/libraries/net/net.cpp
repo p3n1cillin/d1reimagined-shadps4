@@ -36,6 +36,7 @@
 #include "core/libraries/net/net_p2p_ioctl.h"
 #include "core/libraries/net/net_resolver.h"
 #include "core/libraries/net/net_translate.h"
+#include "core/net/d1_contained.h"
 #include "core/net/guest_net.h"
 #include "core/net/p2p_codec.h"
 #include "core/net/p2p_tcp.h"
@@ -2886,7 +2887,24 @@ void SetSystemHooks(SystemHooks hooks) {
     g_hooks = std::move(hooks);
 }
 
+// D1 FORK-LOCAL: contained network messages go to the Lib_Net log.
+static void LogContained(Core::Net::D1Contained::LogLevel level, const std::string& message) {
+    switch (level) {
+    case Core::Net::D1Contained::LogLevel::Info:
+        LOG_INFO(Lib_Net, "{}", message);
+        break;
+    case Core::Net::D1Contained::LogLevel::Warning:
+        LOG_WARNING(Lib_Net, "{}", message);
+        break;
+    case Core::Net::D1Contained::LogLevel::Error:
+        LOG_ERROR(Lib_Net, "{}", message);
+        break;
+    }
+}
+
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {
+    Core::Net::D1Contained::SetLogSink(&LogContained);
+    Core::Net::D1Contained::Active(); // logs the startup line
     LIB_OBJ("ZRAJo-A-ukc", "libSceNet", 1, "libSceNet", &g_in6addr_any);
     LIB_OBJ("XCuA-GqjA-k", "libSceNet", 1, "libSceNet", &g_in6addr_loopback);
     LIB_OBJ("VZgoeBxPXUQ", "libSceNet", 1, "libSceNet", &g_sce_net_dummy);

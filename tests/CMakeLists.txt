@@ -266,6 +266,7 @@ set(HTTP_TEST_SOURCES
     # Under test
     ${CMAKE_SOURCE_DIR}/src/core/libraries/network/http.cpp
     ${CMAKE_SOURCE_DIR}/src/core/libraries/network/http_host_overrides.cpp
+    ${CMAKE_SOURCE_DIR}/src/core/net/d1_contained.cpp
     # Required to link RegisterLib's LIB_FUNCTION calls and the logger's
     # access to EmulatorSettings.
     ${CMAKE_SOURCE_DIR}/src/core/emulator_settings.cpp
@@ -356,6 +357,7 @@ gtest_discover_tests(shadps4_http_test
 # ===========================================================================
 
 set(NET_CORE_SOURCES
+    ${CMAKE_SOURCE_DIR}/src/core/net/d1_contained.cpp
     ${CMAKE_SOURCE_DIR}/src/core/net/guest_net.cpp
     ${CMAKE_SOURCE_DIR}/src/core/net/host_net.cpp
     ${CMAKE_SOURCE_DIR}/src/core/net/p2p_codec.cpp
@@ -374,6 +376,7 @@ endif()
 
 add_executable(shadps4_net_test
     ${NET_CORE_SOURCES}
+    network/test_d1_contained.cpp
     network/test_net_host.cpp
     network/test_net_p2p_codec.cpp
     network/test_net_p2p_guest.cpp

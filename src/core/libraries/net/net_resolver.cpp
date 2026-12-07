@@ -17,6 +17,7 @@
 #include "core/libraries/net/net_error.h"
 #include "core/libraries/net/net_log.h"
 #include "core/libraries/net/net_resolver.h"
+#include "core/net/d1_contained.h"
 #include "core/net/guest_net.h"
 #include "core/net/host_net.h"
 
@@ -29,6 +30,7 @@ namespace Libraries::Net {
 namespace {
 
 using Core::Net::Host::Error;
+namespace D1Contained = Core::Net::D1Contained;
 
 // Each kind has its own preserved abort.
 enum class LookupKind { Ntoa = 0, Aton = 1 };
@@ -67,6 +69,22 @@ bool IsOnline() {
 s32 Lookup(std::string hostname, bool allow_literal, std::vector<u32>* addrs) {
     if (!hostname.empty() && hostname.back() == '.') {
         hostname.pop_back();
+    }
+    // D1 FORK-LOCAL: contained network, names come from D1_NET_HOSTS only.
+    if (D1Contained::Enabled()) {
+        const auto name = D1Contained::ResolveName(D1Contained::Active(), hostname);
+        switch (name.kind) {
+        case D1Contained::NameKind::Localhost:
+            addrs->push_back(htonl(INADDR_LOOPBACK));
+            return 0;
+        case D1Contained::NameKind::Literal:
+        case D1Contained::NameKind::Guest:
+            addrs->push_back(htonl(name.address));
+            return 0;
+        case D1Contained::NameKind::Refused:
+            D1Contained::NoteRefused("name " + hostname);
+            return ORBIS_NET_ERROR_RESOLVER_ENOHOST;
+        }
     }
     if (hostname.compare(0, 9, "localhost") == 0) {
         addrs->push_back(htonl(INADDR_LOOPBACK));
@@ -243,6 +261,11 @@ s32 ReverseLookup(u32 addr, std::string* name) {
     if (addr == htonl(INADDR_LOOPBACK)) {
         *name = "localhost";
         return 0;
+    }
+    // D1 FORK-LOCAL
+    if (D1Contained::Enabled()) {
+        D1Contained::NoteRefused("reverse lookup " + D1Contained::FormatIpv4(ntohl(addr)));
+        return ORBIS_NET_ERROR_RESOLVER_ENOHOST;
     }
     if (!IsOnline()) {
         return ORBIS_NET_ERROR_RESOLVER_ENODNS;

@@ -1,0 +1,492 @@
+// SPDX-FileCopyrightText: Copyright 2026 D1 Reimagined contributors
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+// D1 FORK-LOCAL: contained network (D1_NET_CONTAINED), see d1_contained.h.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+
+#include "core/net/d1_contained.h"
+
+namespace Core::Net::D1Contained {
+
+namespace {
+
+std::string_view Trim(std::string_view text) {
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) {
+        text.remove_prefix(1);
+    }
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) {
+        text.remove_suffix(1);
+    }
+    return text;
+}
+
+std::string NormalizeName(std::string_view name) {
+    std::string out(name);
+    std::transform(out.begin(), out.end(), out.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (!out.empty() && out.back() == '.') {
+        out.pop_back();
+    }
+    return out;
+}
+
+bool IsLoopbackRange(u32 address) {
+    return (address >> 24) == 127;
+}
+
+bool ValidRelay(u32 address) {
+    return IsLoopbackRange(address) && address != LoopbackAddress && address != 0x7f000000 &&
+           address != 0x7fffffff;
+}
+
+bool ValidGuest(u32 address) {
+    return address != 0 && !IsLoopbackRange(address) && address < 0xe0000000;
+}
+
+bool Copy(const sockaddr* addr, socklen_t len, sockaddr_storage* out, socklen_t* out_len) {
+    if (addr == nullptr || len == 0 || len > sizeof(sockaddr_storage)) {
+        return false;
+    }
+    std::memset(out, 0, sizeof(*out));
+    std::memcpy(out, addr, len);
+    *out_len = len;
+    return true;
+}
+
+bool Ipv4Address(const sockaddr* addr, socklen_t len, u32* ip, u16* port) {
+    if (addr == nullptr || addr->sa_family != AF_INET || len < sizeof(sockaddr_in)) {
+        return false;
+    }
+    const auto* in = reinterpret_cast<const sockaddr_in*>(addr);
+    *ip = ntohl(in->sin_addr.s_addr);
+    *port = in->sin_port;
+    return true;
+}
+
+void MakeIpv4(u32 ip, u16 port, sockaddr_storage* out, socklen_t* out_len) {
+    std::memset(out, 0, sizeof(*out));
+    auto* in = reinterpret_cast<sockaddr_in*>(out);
+    in->sin_family = AF_INET;
+    in->sin_port = port;
+    in->sin_addr.s_addr = htonl(ip);
+    *out_len = sizeof(sockaddr_in);
+}
+
+struct Shared {
+    std::mutex mutex;
+    RefusalTracker tracker;
+    LogSink sink = nullptr;
+    std::vector<std::pair<LogLevel, std::string>> pending;
+};
+
+Shared& State() {
+    static Shared shared;
+    return shared;
+}
+
+void Emit(LogLevel level, const std::string& message) {
+    Shared& s = State();
+    std::scoped_lock lock{s.mutex};
+    if (s.sink != nullptr) {
+        s.sink(level, message);
+    } else if (s.pending.size() < 256) {
+        s.pending.emplace_back(level, message);
+    }
+}
+
+std::optional<std::string> Getenv(const char* name) {
+    const char* value = std::getenv(name);
+    if (value == nullptr || *value == '\0') {
+        return std::nullopt;
+    }
+    return std::string(value);
+}
+
+Config LoadFromEnvironment() {
+    const auto contained = Getenv("D1_NET_CONTAINED");
+    const auto guest_ip = Getenv("D1_GUEST_IP");
+    const auto hosts_path = Getenv("D1_NET_HOSTS");
+    std::optional<std::string> hosts_text;
+    if (contained && hosts_path) {
+        constexpr std::streamsize MaxHostsBytes = 1 << 20;
+        std::ifstream file(*hosts_path, std::ios::binary);
+        if (file) {
+            std::string text(std::istreambuf_iterator<char>(file), {});
+            if (!file.bad() && static_cast<std::streamsize>(text.size()) <= MaxHostsBytes) {
+                hosts_text = std::move(text);
+            }
+        }
+    }
+    Config config = BuildConfig(contained, guest_ip, hosts_path.has_value(), hosts_text);
+    if (config.mode == Mode::Contained) {
+        Emit(LogLevel::Info, StartupMessage(config));
+    } else if (config.mode == Mode::FailClosed) {
+        Emit(LogLevel::Error,
+             "D1 contained network: " + config.error + "; refusing all network traffic");
+    }
+    return config;
+}
+
+std::atomic<const Config*> g_override{nullptr};
+
+} // namespace
+
+std::optional<u32> ParseIpv4(std::string_view text) {
+    u32 result = 0;
+    int parts = 0;
+    size_t pos = 0;
+    while (true) {
+        const size_t end = text.find('.', pos);
+        const std::string_view part =
+            text.substr(pos, end == std::string_view::npos ? end : end - pos);
+        if (part.empty() || part.size() > 3 || (part.size() > 1 && part.front() == '0')) {
+            return std::nullopt;
+        }
+        u32 value = 0;
+        for (const char c : part) {
+            if (c < '0' || c > '9') {
+                return std::nullopt;
+            }
+            value = value * 10 + static_cast<u32>(c - '0');
+        }
+        if (value > 255 || ++parts > 4) {
+            return std::nullopt;
+        }
+        result = (result << 8) | value;
+        if (end == std::string_view::npos) {
+            break;
+        }
+        pos = end + 1;
+    }
+    return parts == 4 ? std::optional<u32>(result) : std::nullopt;
+}
+
+std::string FormatIpv4(u32 address) {
+    return std::to_string(address >> 24) + '.' + std::to_string((address >> 16) & 255) + '.' +
+           std::to_string((address >> 8) & 255) + '.' + std::to_string(address & 255);
+}
+
+std::vector<std::string> ParseHostsFile(std::string_view text) {
+    std::vector<std::string> names;
+    std::unordered_set<std::string> seen;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string_view::npos) {
+            end = text.size();
+        }
+        std::string_view line = text.substr(pos, end - pos);
+        pos = end + 1;
+        if (const size_t hash = line.find('#'); hash != std::string_view::npos) {
+            line = line.substr(0, hash);
+        }
+        bool first = true;
+        while (true) {
+            line = Trim(line);
+            if (line.empty()) {
+                break;
+            }
+            size_t token_end = 0;
+            while (token_end < line.size() &&
+                   !std::isspace(static_cast<unsigned char>(line[token_end]))) {
+                ++token_end;
+            }
+            const std::string_view token = line.substr(0, token_end);
+            line.remove_prefix(token_end);
+            if (first) {
+                first = false;
+                if (!ParseIpv4(token)) {
+                    break;
+                }
+                continue;
+            }
+            std::string name = NormalizeName(token);
+            if (!name.empty() && name != "localhost" && seen.insert(name).second) {
+                names.push_back(std::move(name));
+            }
+        }
+    }
+    return names;
+}
+
+u32 BindAddressFor(u32 relay) {
+    for (const u32 last : {1u, 3u, 4u}) {
+        const u32 candidate = (relay & 0xffffff00u) | last;
+        if (candidate != relay && candidate != LoopbackAddress) {
+            return candidate;
+        }
+    }
+    return 0; // unreachable: three candidates, two exclusions
+}
+
+Config BuildConfig(const std::optional<std::string>& contained,
+                   const std::optional<std::string>& guest_ip, bool hosts_set,
+                   const std::optional<std::string>& hosts_text) {
+    Config config;
+    if (!contained || Trim(*contained).empty()) {
+        return config;
+    }
+    config.mode = Mode::FailClosed;
+    const auto relay = ParseIpv4(Trim(*contained));
+    if (!relay || !ValidRelay(*relay)) {
+        config.error = "D1_NET_CONTAINED=" + *contained +
+                       " is not an IPv4 address in 127.0.0.0/8 other than 127.0.0.1";
+        return config;
+    }
+    const std::string guest_text =
+        guest_ip && !Trim(*guest_ip).empty() ? std::string(Trim(*guest_ip)) : DefaultGuestAddress;
+    const auto guest = ParseIpv4(guest_text);
+    if (!guest || !ValidGuest(*guest)) {
+        config.error = "D1_GUEST_IP=" + guest_text + " is not a usable guest address";
+        return config;
+    }
+    if (hosts_set && !hosts_text) {
+        config.error = "D1_NET_HOSTS is set but cannot be read";
+        return config;
+    }
+    config.relay = *relay;
+    config.guest = *guest;
+    config.bind = BindAddressFor(*relay);
+    if (hosts_text) {
+        for (std::string& name : ParseHostsFile(*hosts_text)) {
+            config.names.insert(std::move(name));
+        }
+    }
+    config.mode = Mode::Contained;
+    return config;
+}
+
+std::string StartupMessage(const Config& config) {
+    return "D1 contained network: " + FormatIpv4(config.guest) + " -> " + FormatIpv4(config.relay) +
+           ", " + std::to_string(config.names.size()) + " names, everything else refused";
+}
+
+NameResult ResolveName(const Config& config, std::string_view name) {
+    if (config.mode == Mode::Off) {
+        return {NameKind::Localhost, 0};
+    }
+    if (config.mode == Mode::FailClosed) {
+        return {NameKind::Refused, 0};
+    }
+    const std::string normal = NormalizeName(name);
+    if (normal == "localhost") {
+        return {NameKind::Localhost, LoopbackAddress};
+    }
+    if (const auto literal = ParseIpv4(normal)) {
+        return {NameKind::Literal, *literal};
+    }
+    if (config.names.contains(normal)) {
+        return {NameKind::Guest, config.guest};
+    }
+    return {NameKind::Refused, 0};
+}
+
+bool TranslateDestination(const Config& config, const sockaddr* addr, socklen_t len,
+                          sockaddr_storage* out, socklen_t* out_len) {
+    if (config.mode == Mode::Off) {
+        return Copy(addr, len, out, out_len);
+    }
+    u32 ip;
+    u16 port;
+    if (config.mode != Mode::Contained || !Ipv4Address(addr, len, &ip, &port)) {
+        return false;
+    }
+    if (ip == config.guest) {
+        MakeIpv4(config.relay, port, out, out_len);
+        return true;
+    }
+    if (ip == LoopbackAddress) {
+        MakeIpv4(ip, port, out, out_len);
+        return true;
+    }
+    return false;
+}
+
+bool TranslateBind(const Config& config, const sockaddr* addr, socklen_t len, sockaddr_storage* out,
+                   socklen_t* out_len) {
+    if (config.mode == Mode::Off) {
+        return Copy(addr, len, out, out_len);
+    }
+    u32 ip;
+    u16 port;
+    if (config.mode != Mode::Contained || !Ipv4Address(addr, len, &ip, &port)) {
+        return false;
+    }
+    if (ip == 0 || ip == config.guest) {
+        MakeIpv4(config.bind, port, out, out_len);
+        return true;
+    }
+    if (ip == LoopbackAddress) {
+        MakeIpv4(ip, port, out, out_len);
+        return true;
+    }
+    return false;
+}
+
+void TranslateToGuest(const Config& config, sockaddr* addr, socklen_t len, bool bound_any) {
+    if (config.mode != Mode::Contained) {
+        return;
+    }
+    u32 ip;
+    u16 port;
+    if (!Ipv4Address(addr, len, &ip, &port)) {
+        return;
+    }
+    if (ip == config.bind && bound_any) {
+        reinterpret_cast<sockaddr_in*>(addr)->sin_addr.s_addr = htonl(0);
+    } else if (ip == config.relay || ip == config.bind) {
+        reinterpret_cast<sockaddr_in*>(addr)->sin_addr.s_addr = htonl(config.guest);
+    }
+}
+
+std::optional<std::string> UrlHost(std::string_view url) {
+    if (const size_t scheme = url.find("://"); scheme != std::string_view::npos) {
+        url.remove_prefix(scheme + 3);
+    }
+    url = url.substr(0, url.find_first_of("/?#"));
+    if (const size_t at = url.rfind('@'); at != std::string_view::npos) {
+        url.remove_prefix(at + 1);
+    }
+    if (!url.empty() && url.front() == '[') {
+        const size_t close = url.find(']');
+        if (close == std::string_view::npos) {
+            return std::nullopt;
+        }
+        return std::string(url.substr(1, close - 1));
+    }
+    if (const size_t colon = url.rfind(':'); colon != std::string_view::npos) {
+        url = url.substr(0, colon);
+    }
+    if (url.empty()) {
+        return std::nullopt;
+    }
+    return std::string(url);
+}
+
+std::optional<std::string> EmulatorConnectAddress(const Config& config, std::string_view host) {
+    if (config.mode != Mode::Contained) {
+        return std::nullopt;
+    }
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    const std::string normal = NormalizeName(host);
+    if (normal == "localhost") {
+        return FormatIpv4(LoopbackAddress);
+    }
+    if (normal == "::1") {
+        return normal;
+    }
+    if (const auto literal = ParseIpv4(normal)) {
+        if (IsLoopbackRange(*literal)) {
+            return FormatIpv4(*literal);
+        }
+        if (*literal == config.guest) {
+            return FormatIpv4(config.relay);
+        }
+        return std::nullopt;
+    }
+    if (config.names.contains(normal)) {
+        return FormatIpv4(config.relay);
+    }
+    return std::nullopt;
+}
+
+std::string Describe(const sockaddr* addr, socklen_t len) {
+    u32 ip;
+    u16 port;
+    if (Ipv4Address(addr, len, &ip, &port)) {
+        return FormatIpv4(ip) + ':' + std::to_string(ntohs(port));
+    }
+    if (addr != nullptr && addr->sa_family == AF_INET6 && len >= sizeof(sockaddr_in6)) {
+        const auto* in6 = reinterpret_cast<const sockaddr_in6*>(addr);
+        const auto* bytes = reinterpret_cast<const u8*>(&in6->sin6_addr);
+        std::string text = "[";
+        for (int i = 0; i < 8; ++i) {
+            constexpr char Digits[] = "0123456789abcdef";
+            const unsigned group = (static_cast<unsigned>(bytes[2 * i]) << 8) | bytes[2 * i + 1];
+            if (i != 0) {
+                text += ':';
+            }
+            text += Digits[(group >> 12) & 15];
+            text += Digits[(group >> 8) & 15];
+            text += Digits[(group >> 4) & 15];
+            text += Digits[group & 15];
+        }
+        return text + "]:" + std::to_string(ntohs(in6->sin6_port));
+    }
+    return "address family " + std::to_string(addr != nullptr ? addr->sa_family : -1);
+}
+
+RefusalAction RefusalTracker::Note(const std::string& key) {
+    if (seen_.contains(key)) {
+        return RefusalAction::Silent;
+    }
+    if (seen_.size() < MaxRefusalsLogged) {
+        seen_.insert(key);
+        return RefusalAction::Log;
+    }
+    if (!overflow_noted_) {
+        overflow_noted_ = true;
+        return RefusalAction::LogOverflowNotice;
+    }
+    return RefusalAction::Silent;
+}
+
+void SetLogSink(LogSink sink) {
+    Shared& s = State();
+    std::scoped_lock lock{s.mutex};
+    s.sink = sink;
+    if (sink != nullptr) {
+        for (const auto& [level, message] : s.pending) {
+            sink(level, message);
+        }
+        s.pending.clear();
+    }
+}
+
+const Config& Active() {
+    if (const Config* forced = g_override.load(std::memory_order_acquire)) {
+        return *forced;
+    }
+    static const Config config = LoadFromEnvironment();
+    return config;
+}
+
+void OverrideForTesting(const Config* config) {
+    {
+        Shared& s = State();
+        std::scoped_lock lock{s.mutex};
+        s.tracker = RefusalTracker{};
+        s.pending.clear();
+    }
+    g_override.store(config, std::memory_order_release);
+}
+
+void NoteRefused(const std::string& key) {
+    if (!Enabled()) {
+        return;
+    }
+    RefusalAction action;
+    {
+        Shared& s = State();
+        std::scoped_lock lock{s.mutex};
+        action = s.tracker.Note(key);
+    }
+    if (action == RefusalAction::Log) {
+        Emit(LogLevel::Warning, "D1 contained network: refused " + key);
+    } else if (action == RefusalAction::LogOverflowNotice) {
+        Emit(LogLevel::Warning, "D1 contained network: more refused destinations not shown");
+    }
+}
+
+} // namespace Core::Net::D1Contained

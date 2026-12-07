@@ -137,6 +137,9 @@ IoResult SendTo(NativeSocket s, const void* buf, size_t len, int flags, const so
                 socklen_t addr_len);
 IoResult RecvFrom(NativeSocket s, void* buf, size_t len, int flags, sockaddr* addr,
                   socklen_t* addr_len);
+// D1 FORK-LOCAL: getsockname/getpeername as the guest sees them (see d1_contained.h).
+Error GetSockName(NativeSocket s, sockaddr* addr, socklen_t* len);
+Error GetPeerName(NativeSocket s, sockaddr* addr, socklen_t* len);
 
 // Pollable object another thread can signal to interrupt a wait.
 class WakeHandle {

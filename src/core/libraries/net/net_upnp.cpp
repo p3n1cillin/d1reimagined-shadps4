@@ -5,6 +5,7 @@
 #include <cstring>
 #include <upnperrors.h>
 #include "common/logging/log.h"
+#include "core/net/d1_contained.h"
 #include "net_upnp.h"
 
 #ifdef _WIN32
@@ -35,6 +36,11 @@ UPnPClient::~UPnPClient() {
 }
 
 void UPnPClient::Start() {
+    // D1 FORK-LOCAL: contained network sends no SSDP or router traffic.
+    if (Core::Net::D1Contained::Enabled()) {
+        LOG_INFO(Lib_Net, "UPNP: skipped because the network is contained");
+        return;
+    }
     if (!m_p2p_features_enabled.load()) {
         LOG_INFO(Lib_Net, "UPNP: skipped because Matching2 is disabled");
         return;

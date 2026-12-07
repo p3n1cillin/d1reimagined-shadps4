@@ -11,6 +11,7 @@
 #include "core/libraries/game_custom_data_dialog/game_custom_data_dialog.h"
 #include "core/libraries/np/np_handler/np_handler.h"
 #include "core/libraries/system/systemservice.h"
+#include "core/net/d1_contained.h"
 #include "core/user_manager.h"
 #include "core/user_settings.h"
 
@@ -119,6 +120,11 @@ NpHandler::GameCustomDataResult NpHandler::SendGameCustomData(s32 user_id,
     body += "--" + boundary + "--\r\n";
 
     httplib::Client cli(base_url);
+    // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
+    if (!Core::Net::D1Contained::ContainHttpClient(cli, base_url)) {
+        result.message = "offline";
+        return result;
+    }
     cli.set_connection_timeout(5);
     cli.set_read_timeout(20);
     httplib::Headers headers = {{"Authorization", "Bearer " + token}};
@@ -153,6 +159,11 @@ NpHandler::GameCustomDataResult NpHandler::ListReceivedGameCustomData(
     const std::string lang = np_language.empty() ? UserLanguage(user_id) : np_language;
 
     httplib::Client cli(base_url);
+    // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
+    if (!Core::Net::D1Contained::ContainHttpClient(cli, base_url)) {
+        result.message = "offline";
+        return result;
+    }
     cli.set_connection_timeout(5);
     cli.set_read_timeout(10);
     const httplib::Headers headers = {{"Authorization", "Bearer " + token},

@@ -5,7 +5,11 @@
 #include <array>
 #include <climits>
 #include <cstdint>
+#include <mutex>
+#include <string>
+#include <unordered_set>
 
+#include "core/net/d1_contained.h"
 #include "core/net/host_net.h"
 
 #ifdef _WIN32
@@ -348,10 +352,75 @@ Error CreateSocketPair(int family, int type, int protocol, NativeSocket out[2]) 
 #endif
 }
 
+// D1 FORK-LOCAL: contained network. A guest bind to INADDR_ANY lands on one loopback address; the
+// sockets that asked for ANY are remembered so getsockname still shows 0.0.0.0.
+namespace {
+
+std::mutex g_bound_any_mutex;
+std::unordered_set<NativeSocket> g_bound_any;
+
+void RememberBoundAny(NativeSocket s) {
+    std::scoped_lock lock{g_bound_any_mutex};
+    g_bound_any.insert(s);
+}
+
+bool IsBoundAny(NativeSocket s) {
+    std::scoped_lock lock{g_bound_any_mutex};
+    return g_bound_any.contains(s);
+}
+
+void ForgetBoundAny(NativeSocket s) {
+    if (D1Contained::Active().mode != D1Contained::Mode::Contained) {
+        return;
+    }
+    std::scoped_lock lock{g_bound_any_mutex};
+    g_bound_any.erase(s);
+}
+
+// A socket that was never bound would send from whatever address the host picks.
+Error EnsureLoopbackSource(const D1Contained::Config& d1, NativeSocket s) {
+    sockaddr_storage name{};
+    socklen_t name_len = sizeof(name);
+    if (getsockname(s, reinterpret_cast<sockaddr*>(&name), &name_len) == 0 &&
+        (name.ss_family != AF_INET || reinterpret_cast<sockaddr_in*>(&name)->sin_port != 0)) {
+        return Error::Ok;
+    }
+    sockaddr_in local{};
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(d1.bind);
+    return bind(s, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0 ? Error::Ok
+                                                                            : LastError();
+}
+
+// Rewrites a guest destination for the host. Anything but a refusal returns Ok.
+Error MapDestination(const D1Contained::Config& d1, NativeSocket s, const sockaddr*& addr,
+                     socklen_t& len, sockaddr_storage* mapped) {
+    socklen_t mapped_len = 0;
+    if (!D1Contained::TranslateDestination(d1, addr, len, mapped, &mapped_len)) {
+        D1Contained::NoteRefused(D1Contained::Describe(addr, len));
+        return Error::NetUnreach;
+    }
+    if (const Error e = EnsureLoopbackSource(d1, s); e != Error::Ok) {
+        return e;
+    }
+    addr = reinterpret_cast<const sockaddr*>(mapped);
+    len = mapped_len;
+    return Error::Ok;
+}
+
+void MapSource(sockaddr* addr, socklen_t* len, bool bound_any) {
+    if (addr != nullptr && len != nullptr) {
+        D1Contained::TranslateToGuest(D1Contained::Active(), addr, *len, bound_any);
+    }
+}
+
+} // namespace
+
 void CloseSocket(NativeSocket s) {
     if (s == InvalidSocket) {
         return;
     }
+    ForgetBoundAny(s);
 #ifdef _WIN32
     closesocket(s);
 #else
@@ -407,10 +476,39 @@ void PrepareClose(NativeSocket s, bool guest_blocking) {
 }
 
 Error Bind(NativeSocket s, const sockaddr* addr, socklen_t len) {
+    // D1 FORK-LOCAL: contained network, see d1_contained.h.
+    const auto& d1 = D1Contained::Active();
+    if (d1.mode != D1Contained::Mode::Off) {
+        sockaddr_storage mapped;
+        socklen_t mapped_len = 0;
+        if (!D1Contained::TranslateBind(d1, addr, len, &mapped, &mapped_len)) {
+            D1Contained::NoteRefused("bind " + D1Contained::Describe(addr, len));
+            return Error::AddrNotAvail;
+        }
+        const bool any = reinterpret_cast<const sockaddr_in*>(addr)->sin_addr.s_addr == 0;
+        const Error e = bind(s, reinterpret_cast<const sockaddr*>(&mapped), mapped_len) == 0
+                            ? Error::Ok
+                            : LastError();
+        if (e == Error::Ok && any) {
+            RememberBoundAny(s);
+        }
+        return e;
+    }
     return bind(s, addr, len) == 0 ? Error::Ok : LastError();
 }
 
 Error Listen(NativeSocket s, int backlog) {
+    // D1 FORK-LOCAL
+    const auto& d1 = D1Contained::Active();
+    if (d1.mode == D1Contained::Mode::FailClosed) {
+        D1Contained::NoteRefused("listen");
+        return Error::NetUnreach;
+    }
+    if (d1.mode == D1Contained::Mode::Contained) {
+        if (const Error e = EnsureLoopbackSource(d1, s); e != Error::Ok) {
+            return e;
+        }
+    }
     return listen(s, backlog) == 0 ? Error::Ok : LastError();
 }
 
@@ -419,6 +517,13 @@ Error ShutdownSocket(NativeSocket s, int how) {
 }
 
 Error Connect(NativeSocket s, const sockaddr* addr, socklen_t len) {
+    // D1 FORK-LOCAL
+    sockaddr_storage mapped;
+    if (const auto& d1 = D1Contained::Active(); d1.mode != D1Contained::Mode::Off) {
+        if (const Error e = MapDestination(d1, s, addr, len, &mapped); e != Error::Ok) {
+            return e;
+        }
+    }
     if (connect(s, addr, len) == 0) {
         return Error::Ok;
     }
@@ -478,12 +583,22 @@ NativeSocket Accept(NativeSocket s, sockaddr* addr, socklen_t* len, Error* error
             return InvalidSocket;
         }
         *error = Error::Ok;
+        MapSource(addr, len, false); // D1 FORK-LOCAL
         return c;
     }
 }
 
 IoResult SendTo(NativeSocket s, const void* buf, size_t len, int flags, const sockaddr* addr,
                 socklen_t addr_len) {
+    // D1 FORK-LOCAL: contained network
+    sockaddr_storage mapped;
+    if (addr != nullptr) {
+        if (const auto& d1 = D1Contained::Active(); d1.mode != D1Contained::Mode::Off) {
+            if (const Error e = MapDestination(d1, s, addr, addr_len, &mapped); e != Error::Ok) {
+                return {-1, e};
+            }
+        }
+    }
 #ifdef MSG_NOSIGNAL
     flags |= MSG_NOSIGNAL;
 #endif
@@ -520,12 +635,39 @@ IoResult RecvFrom(NativeSocket s, void* buf, size_t len, int flags, sockaddr* ad
 #ifdef _WIN32
         // Winsock fails truncated datagrams with WSAEMSGSIZE. BSD returns the length read.
         if (e == Error::MsgSize) {
+            MapSource(addr, addr_len, false); // D1 FORK-LOCAL
             return {n_len, Error::Ok};
         }
 #endif
         return {-1, e};
     }
+    MapSource(addr, addr_len, false); // D1 FORK-LOCAL
     return {static_cast<s64>(n), Error::Ok};
+}
+
+// D1 FORK-LOCAL: a bound-ANY socket still shows 0.0.0.0 until it is connected.
+Error GetSockName(NativeSocket s, sockaddr* addr, socklen_t* len) {
+    if (getsockname(s, addr, len) != 0) {
+        return LastError();
+    }
+    if (D1Contained::Active().mode == D1Contained::Mode::Contained) {
+        bool any = IsBoundAny(s);
+        if (any) {
+            sockaddr_storage peer;
+            socklen_t peer_len = sizeof(peer);
+            any = getpeername(s, reinterpret_cast<sockaddr*>(&peer), &peer_len) != 0;
+        }
+        MapSource(addr, len, any);
+    }
+    return Error::Ok;
+}
+
+Error GetPeerName(NativeSocket s, sockaddr* addr, socklen_t* len) {
+    if (getpeername(s, addr, len) != 0) {
+        return LastError();
+    }
+    MapSource(addr, len, false);
+    return Error::Ok;
 }
 
 WakeHandle::WakeHandle() {

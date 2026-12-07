@@ -9,6 +9,7 @@
 #include "common/logging/log.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/np/np_handler/np_handler.h"
+#include "core/net/d1_contained.h"
 
 namespace Libraries::Np {
 
@@ -67,9 +68,13 @@ std::vector<u8> DownloadPng(const std::string& url) {
         return {};
     }
     httplib::Client img(origin);
+    // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
+    if (!Core::Net::D1Contained::ContainHttpClient(img, origin)) {
+        return {};
+    }
     img.set_connection_timeout(5);
     img.set_read_timeout(15);
-    img.set_follow_location(true);
+    img.set_follow_location(!Core::Net::D1Contained::Enabled()); // D1 FORK-LOCAL
 #ifdef CPPHTTPLIB_OPENSSL_SUPPORT
     // Same rule as sceHttp: verify the server unless the user turned that off.
     img.enable_server_certificate_verification(!EmulatorSettings.IsForcedHttpsDisabled());
@@ -115,6 +120,10 @@ NpHandler::ProfileCard NpHandler::FetchProfileCard(s32 user_id, const std::strin
         return card;
     }
     httplib::Client api(base_url);
+    // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
+    if (!Core::Net::D1Contained::ContainHttpClient(api, base_url)) {
+        return card;
+    }
     api.set_connection_timeout(5);
     api.set_read_timeout(10);
     const std::string path =
@@ -155,6 +164,10 @@ bool NpHandler::SendGriefReport(s32 user_id, const std::string& account_id,
         return false;
     }
     httplib::Client api(base_url);
+    // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
+    if (!Core::Net::D1Contained::ContainHttpClient(api, base_url)) {
+        return false;
+    }
     api.set_connection_timeout(5);
     api.set_read_timeout(10);
     const std::string body = json{{"items", items}}.dump();

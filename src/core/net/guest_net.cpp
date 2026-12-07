@@ -12,6 +12,7 @@
 #include <variant>
 #include <vector>
 
+#include "core/net/d1_contained.h"
 #include "core/net/guest_net.h"
 #include "core/net/p2p_transport.h"
 
@@ -883,7 +884,7 @@ NetResult SocketGetName(s32 id, sockaddr* addr, socklen_t* len) {
     if (s->IsP2P()) {
         return NetResult::Fail(Error::Inval); // use P2PSocketGetName
     }
-    return FromError(getsockname(s->native, addr, len) == 0 ? Error::Ok : Host::LastError());
+    return FromError(Host::GetSockName(s->native, addr, len));
 }
 
 NetResult SocketGetPeerName(s32 id, sockaddr* addr, socklen_t* len) {
@@ -894,7 +895,7 @@ NetResult SocketGetPeerName(s32 id, sockaddr* addr, socklen_t* len) {
     if (s->IsP2P()) {
         return NetResult::Fail(Error::Inval); // use P2PSocketGetPeerName
     }
-    return FromError(getpeername(s->native, addr, len) == 0 ? Error::Ok : Host::LastError());
+    return FromError(Host::GetPeerName(s->native, addr, len));
 }
 
 NetResult SocketSetHostOption(s32 id, int level, int name, const void* value, socklen_t len) {
@@ -904,6 +905,13 @@ NetResult SocketSetHostOption(s32 id, int level, int name, const void* value, so
     }
     if (s->IsP2P()) {
         return NetResult::Fail(Error::NoProtoOpt);
+    }
+    // D1 FORK-LOCAL: a multicast join or interface choice would put packets on a real adapter.
+    if (D1Contained::Enabled() && (level == IPPROTO_IP || level == IPPROTO_IPV6) &&
+        (name == IP_ADD_MEMBERSHIP || name == IP_MULTICAST_IF || name == IPV6_JOIN_GROUP ||
+         name == IPV6_MULTICAST_IF)) {
+        D1Contained::NoteRefused("multicast socket option");
+        return NetResult::Fail(Error::NetUnreach);
     }
     return FromError(setsockopt(s->native, level, name, static_cast<const char*>(value), len) == 0
                          ? Error::Ok

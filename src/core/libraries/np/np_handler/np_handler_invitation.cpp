@@ -11,6 +11,7 @@
 #include "core/libraries/invitation_dialog/invitation_dialog.h"
 #include "core/libraries/np/np_handler/np_handler.h"
 #include "core/libraries/system/systemservice.h"
+#include "core/net/d1_contained.h"
 #include "imgui/invitation_prompt_layer.h"
 
 namespace Libraries::Np {
@@ -99,6 +100,11 @@ bool NpHandler::SendSessionInvitation(s32 user_id, const std::string& session_id
     const std::string content_type = "multipart/mixed; boundary=" + boundary;
 
     httplib::Client cli(base_url);
+    // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
+    if (!Core::Net::D1Contained::ContainHttpClient(cli, base_url)) {
+        LOG_ERROR(NpHandler, "POST {} not sent: network contained", path);
+        return false;
+    }
     cli.set_connection_timeout(5);
     cli.set_read_timeout(10);
     const httplib::Headers headers = {{"Authorization", "Bearer " + token}};

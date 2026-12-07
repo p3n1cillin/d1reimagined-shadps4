@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include "common/logging/log.h"
+#include "core/net/d1_contained.h"
 #include "shadnet/client.h" // socket platform typedefs + protocol constants
 #include "shadnet/server_probe.h"
 
@@ -55,7 +56,20 @@ ProbeInfo ProbeServer(const std::string& host, u16 port, u32 timeout_ms) {
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
 
-    if (::getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &res_list) != 0 ||
+    // D1 FORK-LOCAL: contained network, only loopback or a D1_NET_HOSTS name (connected to B).
+    std::string connect_host = host;
+    if (Core::Net::D1Contained::Enabled()) {
+        const auto address =
+            Core::Net::D1Contained::EmulatorConnectAddress(Core::Net::D1Contained::Active(), host);
+        if (!address) {
+            Core::Net::D1Contained::NoteRefused("shadNet probe " + host + ":" +
+                                                std::to_string(port));
+            return info; // Unreachable
+        }
+        connect_host = *address;
+    }
+
+    if (::getaddrinfo(connect_host.c_str(), std::to_string(port).c_str(), &hints, &res_list) != 0 ||
         !res_list) {
         LOG_WARNING(ShadNet, "probe: DNS resolution failed for '{}'", host);
         return info; // Unreachable

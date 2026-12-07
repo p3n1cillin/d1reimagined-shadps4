@@ -42,6 +42,7 @@ typedef int net_socket;
 #include "core/libraries/error_codes.h"
 #include "core/libraries/net/net_error.h"
 #include "core/libraries/net/net_types.h"
+#include "core/net/d1_contained.h"
 #include "net_util.h"
 
 namespace NetUtil {
@@ -378,6 +379,17 @@ static bool IsLocalIpv4(const char* text, in_addr* out) {
 bool NetUtilInternal::RetrieveIp() {
     std::scoped_lock lock{m_mutex};
 
+    // D1 FORK-LOCAL: contained network. The guest address is V; nothing is probed.
+    if (const auto& contained = Core::Net::D1Contained::Active();
+        contained.mode != Core::Net::D1Contained::Mode::Off) {
+        if (contained.mode != Core::Net::D1Contained::Mode::Contained) {
+            return false;
+        }
+        ip = Core::Net::D1Contained::FormatIpv4(contained.guest);
+        LOG_INFO(Lib_Net, "local ip {} (contained network)", ip);
+        return true;
+    }
+
     if (const char* guest = std::getenv("D1_GUEST_IP"); guest && *guest) {
         in_addr addr{};
         if (IsLocalIpv4(guest, &addr)) {
@@ -429,6 +441,20 @@ bool NetUtilInternal::RetrieveIp() {
 }
 
 int NetUtilInternal::ResolveHostname(const char* hostname, Libraries::Net::OrbisNetInAddr* addr) {
+    // D1 FORK-LOCAL: contained network, names come from D1_NET_HOSTS only.
+    if (Core::Net::D1Contained::Enabled()) {
+        const auto name =
+            Core::Net::D1Contained::ResolveName(Core::Net::D1Contained::Active(), hostname);
+        if (name.kind == Core::Net::D1Contained::NameKind::Refused) {
+            Core::Net::D1Contained::NoteRefused(std::string("name ") + hostname);
+            return ORBIS_NET_ERETURN;
+        }
+        addr->inaddr_addr = htonl(name.kind == Core::Net::D1Contained::NameKind::Localhost
+                                      ? Core::Net::D1Contained::LoopbackAddress
+                                      : name.address);
+        return ORBIS_OK;
+    }
+
     const addrinfo hints = {
         .ai_flags = AI_V4MAPPED | AI_ADDRCONFIG,
         .ai_family = AF_INET,

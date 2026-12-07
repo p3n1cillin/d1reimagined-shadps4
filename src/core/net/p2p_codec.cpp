@@ -247,7 +247,8 @@ PseudoHeader FramingCodec::StreamPseudoHeader(const Endpoint& peer) {
         sockaddr_storage local{};
         socklen_t local_len = sizeof(local);
         if (Host::Connect(probe, peer.Sockaddr(), peer.Length()) == Host::Error::Ok &&
-            getsockname(probe, reinterpret_cast<sockaddr*>(&local), &local_len) == 0) {
+            Host::GetSockName(probe, reinterpret_cast<sockaddr*>(&local), &local_len) ==
+                Host::Error::Ok) {
             std::memcpy(pseudo.local.data(), address_of(local), size);
         }
         Host::CloseSocket(probe);

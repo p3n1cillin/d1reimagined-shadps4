@@ -32,6 +32,7 @@
 #include "core/libraries/libs.h"
 #include "core/libraries/network/http.h"
 #include "core/libraries/network/http_host_overrides.h"
+#include "core/net/d1_contained.h"
 #include "http_error.h"
 
 #if __has_include(<httplib.h>)
@@ -866,6 +867,11 @@ static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_
             base_url += ":" + std::to_string(plan.port);
         }
         httplib::Client cli(base_url);
+        // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
+        if (!Core::Net::D1Contained::ContainHttpClient(cli, base_url)) {
+            SynthesizeTransportFailureResponse(out_res);
+            return TranslateHttplibError(httplib::Error::Connection);
+        }
         cli.set_connection_timeout(pick_timeout_seconds(plan.settings.connect_timeout_us, 30));
         cli.set_read_timeout(pick_timeout_seconds(plan.settings.recv_timeout_us, 120));
         cli.set_write_timeout(pick_timeout_seconds(plan.settings.send_timeout_us, 120));

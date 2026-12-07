@@ -14,6 +14,7 @@
 #include "common/stb.h"
 #include "core/libraries/game_custom_data_dialog/game_custom_data_dialog_ui.h"
 #include "core/libraries/np/np_handler/np_handler.h"
+#include "core/net/d1_contained.h"
 #include "imgui/imgui_std.h"
 
 namespace Libraries::GameCustomDataDialog {
@@ -450,7 +451,12 @@ void GameCustomDataDialogUi::DrawReceive() {
         if (is_url) {
             LOG_INFO(Lib_GameCustomDataDialog, "player opened link of item {}: {}",
                      sel->data.item_id, sel->data.url);
-            SDL_OpenURL(sel->data.url.c_str());
+            // D1 FORK-LOCAL: a contained network opens no links.
+            if (::Core::Net::D1Contained::Enabled()) {
+                ::Core::Net::D1Contained::NoteRefused("url " + sel->data.url);
+            } else {
+                SDL_OpenURL(sel->data.url.c_str());
+            }
         } else {
             LOG_INFO(Lib_GameCustomDataDialog, "player chose item {} '{}' from {}",
                      sel->data.item_id, sel->data.data_name, sel->data.from_online_id);

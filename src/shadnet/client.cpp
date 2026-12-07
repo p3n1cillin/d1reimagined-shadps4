@@ -12,6 +12,7 @@
 #include "common/logging/log.h"
 #include "common/scm_rev.h"
 #include "common/thread.h"
+#include "core/net/d1_contained.h"
 #include "shadnet.pb.h"
 
 #ifdef _WIN32
@@ -297,7 +298,21 @@ bool ShadNetClient::DoConnect() {
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
 
-    if (::getaddrinfo(m_host.c_str(), std::to_string(m_port).c_str(), &hints, &res_list) != 0 ||
+    // D1 FORK-LOCAL: contained network, only loopback or a D1_NET_HOSTS name (connected to B).
+    std::string connect_host = m_host;
+    if (Core::Net::D1Contained::Enabled()) {
+        const auto address = Core::Net::D1Contained::EmulatorConnectAddress(
+            Core::Net::D1Contained::Active(), m_host);
+        if (!address) {
+            Core::Net::D1Contained::NoteRefused("shadNet " + m_host + ":" + std::to_string(m_port));
+            m_state = ShadNetState::FailureResolve;
+            return false;
+        }
+        connect_host = *address;
+    }
+
+    if (::getaddrinfo(connect_host.c_str(), std::to_string(m_port).c_str(), &hints, &res_list) !=
+            0 ||
         !res_list) {
         LOG_ERROR(ShadNet, "DNS resolution failed for '{}'", m_host);
         m_state = ShadNetState::FailureResolve;

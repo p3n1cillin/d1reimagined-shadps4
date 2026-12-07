@@ -754,7 +754,13 @@ TEST(D1ContainedFailClosed, GuestCallsAreRefusedAndInternalPairsStillWork) {
         Error::NetUnreach);
 
     s32 pair[2]{};
-    EXPECT_EQ(SocketCreatePair(AF_INET, SOCK_STREAM, 0, pair).error, Error::Ok);
+    // As the guest's own pairs: Unix, except on Windows, where a pair is a loopback TCP connection.
+#ifdef _WIN32
+    constexpr int PairFamily = AF_INET;
+#else
+    constexpr int PairFamily = AF_UNIX;
+#endif
+    EXPECT_EQ(SocketCreatePair(PairFamily, SOCK_STREAM, 0, pair).error, Error::Ok);
     const char byte = 'x';
     EXPECT_EQ(SocketSendTo(pair[0], &byte, 1, 0, false, nullptr, 0).value, 1);
     Host::WakeHandle wake;

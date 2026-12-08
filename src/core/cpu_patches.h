@@ -105,6 +105,12 @@ using D1DetourCallback = void(PS4_SYSV_ABI*)(D1DetourRegisters* regs, u64 site_v
 bool InstallD1Detour(u64 site_vaddr, std::span<const u8> span, D1DetourCallback callback,
                      bool callback_after = false);
 
+/// D1: installs a fast null-rdi guard at `site_vaddr`. When `rdi == 0`, invokes `on_null` (if
+/// provided) with the guest registers and jumps to `skip_to_vaddr` instead of executing the guarded
+/// dereference/body; otherwise runs the relocated instructions at `site_vaddr` and continues.
+bool InstallD1NullRdiSkip(u64 site_vaddr, std::span<const u8> span, u64 skip_to_vaddr,
+                          D1DetourCallback on_null = nullptr);
+
 // Windows static guest red-zone protection
 /// Keeps Windows exception dispatch outside live guest red zones at faultable memory accesses.
 RedZonePatchResult PatchRedZoneMemoryInstructions(u64 segment_addr, u64 segment_size,

@@ -3082,8 +3082,63 @@ void PrePatchInstructions(u64 segment_addr, u64 segment_size) {
     PatchGuestRdtsc(reinterpret_cast<u8*>(segment_addr), segment_size);
 }
 
-bool InstallD1Detour(u64 site_vaddr, std::span<const u8> span, D1DetourCallback callback,
-                     bool callback_after) {
+namespace {
+
+void EmitD1CallbackCall(Xbyak::CodeGenerator& g, D1DetourCallback callback, u64 site_vaddr) {
+    // Keep the guest's red zone intact, then save everything the callback may clobber.
+    g.lea(rsp, ptr[rsp - GuestRedZoneSize]);
+    g.push(rax);
+    g.push(rcx);
+    g.push(rdx);
+    g.push(rbx);
+    g.push(rbp);
+    g.push(rsi);
+    g.push(rdi);
+    g.push(r8);
+    g.push(r9);
+    g.push(r10);
+    g.push(r11);
+    g.push(r12);
+    g.push(r13);
+    g.push(r14);
+    g.push(r15);
+    g.pushfq();
+    g.mov(rdi, rsp); // D1DetourRegisters*
+    g.mov(rsi, site_vaddr);
+    g.mov(rbx, rsp); // callee-saved across the call
+    g.and_(rsp, -32);
+    g.sub(rsp, 16 * 32);
+    for (int i = 0; i < 16; ++i) {
+        g.vmovdqu(ptr[rsp + i * 32], Xbyak::Ymm(i));
+    }
+    g.mov(rax, reinterpret_cast<u64>(callback));
+    g.call(rax);
+    for (int i = 0; i < 16; ++i) {
+        g.vmovdqu(Xbyak::Ymm(i), ptr[rsp + i * 32]);
+    }
+    g.mov(rsp, rbx);
+    g.popfq();
+    g.pop(r15);
+    g.pop(r14);
+    g.pop(r13);
+    g.pop(r12);
+    g.pop(r11);
+    g.pop(r10);
+    g.pop(r9);
+    g.pop(r8);
+    g.pop(rdi);
+    g.pop(rsi);
+    g.pop(rbp);
+    g.pop(rbx);
+    g.pop(rdx);
+    g.pop(rcx);
+    g.pop(rax);
+    g.lea(rsp, ptr[rsp + GuestRedZoneSize]);
+}
+
+bool DecodeDetourSpan(u64 site_vaddr, std::span<const u8> span, PatchModule*& module_out,
+                      u8*& site_out, std::vector<DecodedCodeInstruction>& instructions_out,
+                      uintptr_t& after_out) {
     if (MemoryPatcher::g_eboot_address == 0) {
         LOG_ERROR(Core, "D1 detour {:#x}: the main executable is not loaded", site_vaddr);
         return false;
@@ -3100,7 +3155,7 @@ bool InstallD1Detour(u64 site_vaddr, std::span<const u8> span, D1DetourCallback 
         return false;
     }
     // Whole instructions covering the jump and the pinned span.
-    std::vector<DecodedCodeInstruction> instructions;
+    instructions_out.clear();
     uintptr_t at = reinterpret_cast<uintptr_t>(site);
     size_t size = 0;
     while (size < std::max(NearJumpSize, span.size())) {
@@ -3112,8 +3167,26 @@ bool InstallD1Detour(u64 site_vaddr, std::span<const u8> span, D1DetourCallback 
         }
         size += decoded.instruction.length;
         at += decoded.instruction.length;
-        instructions.push_back(decoded);
+        instructions_out.push_back(decoded);
     }
+    module_out = module;
+    site_out = site;
+    after_out = at;
+    return true;
+}
+
+} // namespace
+
+bool InstallD1Detour(u64 site_vaddr, std::span<const u8> span, D1DetourCallback callback,
+                     bool callback_after) {
+    PatchModule* module = nullptr;
+    u8* site = nullptr;
+    std::vector<DecodedCodeInstruction> instructions;
+    uintptr_t at = 0;
+    if (!DecodeDetourSpan(site_vaddr, span, module, site, instructions, at)) {
+        return false;
+    }
+    const size_t size = at - reinterpret_cast<uintptr_t>(site);
 
     auto& g = module->trampoline_gen;
     const size_t start = g.getSize();
@@ -3131,55 +3204,7 @@ bool InstallD1Detour(u64 site_vaddr, std::span<const u8> span, D1DetourCallback 
         if (callback_after && !relocate()) {
             return false;
         }
-        // Keep the guest's red zone intact, then save everything the callback may clobber.
-        g.lea(rsp, ptr[rsp - GuestRedZoneSize]);
-        g.push(rax);
-        g.push(rcx);
-        g.push(rdx);
-        g.push(rbx);
-        g.push(rbp);
-        g.push(rsi);
-        g.push(rdi);
-        g.push(r8);
-        g.push(r9);
-        g.push(r10);
-        g.push(r11);
-        g.push(r12);
-        g.push(r13);
-        g.push(r14);
-        g.push(r15);
-        g.pushfq();
-        g.mov(rdi, rsp); // D1DetourRegisters*
-        g.mov(rsi, site_vaddr);
-        g.mov(rbx, rsp); // callee-saved across the call
-        g.and_(rsp, -32);
-        g.sub(rsp, 16 * 32);
-        for (int i = 0; i < 16; ++i) {
-            g.vmovdqu(ptr[rsp + i * 32], Xbyak::Ymm(i));
-        }
-        g.mov(rax, reinterpret_cast<u64>(callback));
-        g.call(rax);
-        for (int i = 0; i < 16; ++i) {
-            g.vmovdqu(Xbyak::Ymm(i), ptr[rsp + i * 32]);
-        }
-        g.mov(rsp, rbx);
-        g.popfq();
-        g.pop(r15);
-        g.pop(r14);
-        g.pop(r13);
-        g.pop(r12);
-        g.pop(r11);
-        g.pop(r10);
-        g.pop(r9);
-        g.pop(r8);
-        g.pop(rdi);
-        g.pop(rsi);
-        g.pop(rbp);
-        g.pop(rbx);
-        g.pop(rdx);
-        g.pop(rcx);
-        g.pop(rax);
-        g.lea(rsp, ptr[rsp + GuestRedZoneSize]);
+        EmitD1CallbackCall(g, callback, site_vaddr);
         if (!callback_after && !relocate()) {
             return false;
         }
@@ -3196,6 +3221,59 @@ bool InstallD1Detour(u64 site_vaddr, std::span<const u8> span, D1DetourCallback 
     patch.jmp(trampoline, Xbyak::CodeGenerator::LabelType::T_NEAR);
     patch.nop(size - NearJumpSize);
     LOG_INFO(Core, "D1 detour installed at {:#x} ({} bytes relocated)", site_vaddr, size);
+    return true;
+}
+
+bool InstallD1NullRdiSkip(u64 site_vaddr, std::span<const u8> span, u64 skip_to_vaddr,
+                          D1DetourCallback on_null) {
+    PatchModule* module = nullptr;
+    u8* site = nullptr;
+    std::vector<DecodedCodeInstruction> instructions;
+    uintptr_t at = 0;
+    if (!DecodeDetourSpan(site_vaddr, span, module, site, instructions, at)) {
+        return false;
+    }
+    const auto* skip_target =
+        reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address + skip_to_vaddr);
+    if (skip_target < module->start || skip_target >= module->end) {
+        LOG_ERROR(Core, "D1 null-rdi guard {:#x}: skip target {:#x} outside module", site_vaddr,
+                  skip_to_vaddr);
+        return false;
+    }
+    const size_t size = at - reinterpret_cast<uintptr_t>(site);
+
+    auto& g = module->trampoline_gen;
+    const size_t start = g.getSize();
+    try {
+        Xbyak::Label normal_label;
+        g.test(rdi, rdi);
+        g.jnz(normal_label, Xbyak::CodeGenerator::T_NEAR);
+        if (on_null != nullptr) {
+            EmitD1CallbackCall(g, on_null, site_vaddr);
+        }
+        g.jmp(reinterpret_cast<void*>(MemoryPatcher::g_eboot_address + skip_to_vaddr));
+        g.L(normal_label);
+        for (const auto& decoded : instructions) {
+            if (!EncodeRelocatedInstruction(decoded, g)) {
+                g.setSize(start);
+                LOG_ERROR(Core, "D1 null-rdi guard {:#x}: relocation refused", site_vaddr);
+                return false;
+            }
+        }
+        g.jmp(reinterpret_cast<void*>(at));
+    } catch (const Xbyak::Error& error) {
+        g.setSize(start);
+        LOG_ERROR(Core, "D1 null-rdi guard {:#x}: trampoline: {}", site_vaddr, error.what());
+        return false;
+    }
+    const auto* trampoline = g.getCode() + start;
+    auto& patch = module->patch_gen;
+    patch.reset();
+    patch.setSize(reinterpret_cast<uintptr_t>(site) - reinterpret_cast<uintptr_t>(patch.getCode()));
+    patch.jmp(trampoline, Xbyak::CodeGenerator::LabelType::T_NEAR);
+    patch.nop(size - NearJumpSize);
+    LOG_INFO(Core, "D1 null-rdi guard installed at {:#x} -> {:#x} ({} bytes relocated)", site_vaddr,
+             skip_to_vaddr, size);
     return true;
 }
 

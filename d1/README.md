@@ -23,6 +23,16 @@ Each change is one commit on `d1`, with the reason in its message (`git log v.0.
 
 ## Building
 
+### Prebuilt binaries
+
+Every push to `d1` that builds and passes its tests replaces the
+[`d1-latest` pre-release](https://github.com/p3n1cillin/d1reimagined-shadps4/releases/tag/d1-latest):
+`shadps4-d1-win64.zip` (`shadPS4.exe`), `shadps4-d1-linux-appimage.zip` (the AppImage) and
+`SHA256SUMS.txt`. It is the emulator only. Tester releases of D1 Reimagined, with the servers and the
+launcher, come from [d1reimagined-source](https://github.com/p3n1cillin/d1reimagined-source/releases).
+CI builds macOS only when the workflow is started by hand (Actions, Build and Release, Run workflow),
+because macOS runners are often unavailable.
+
 ### Windows (the reference setup)
 
 Requirements: Visual Studio 2022 Build Tools (C++ workload and Windows SDK), CMake 3.24 or newer,

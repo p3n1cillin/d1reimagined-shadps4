@@ -276,7 +276,8 @@ void WindowSDL::WaitEvent() {
         return;
     }
 
-    if (!d1_video && ImGui::Core::ProcessEvent(&event)) {
+    // D1: pass keyboard/mouse gameplay inputs through passive ImGui overlays even when D1_VIDEO=0.
+    if (!d1_video && ImGui::Core::ProcessEvent(&event) && !D1PassThroughOverlay(event)) {
         return;
     }
 

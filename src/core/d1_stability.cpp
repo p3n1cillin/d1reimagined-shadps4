@@ -16,9 +16,14 @@
 //                    test reads a zeroed entry, so the detector takes its report-only branch and
 //                    the game carries on with its own recovery. Logged once per stall.
 //   D1_HITCH_HALT=1  the same detour, logging only (the game still halts).
-// Unset: no detour; the game halts as on the console.
+//   D1_SPARROW_NULL_GUARD=0  default on for 56578: at 0x7423DF (`mov byte [r13+0xc],1`) in the
+//                            Sparrow summon path, component lookup 0x3090d0 can return r13 = 0;
+//                            when null, redirect r13 to a scratch sink instead of faulting (r13 is
+//                            never read again before being overwritten). Set 0 to keep the crash.
+// Unset D1_HITCH_HALT: no hitch detour; the game halts as on the console.
 
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -39,14 +44,33 @@ constexpr std::array<u8, 6> HitchHaltTestNext = {0xF6, 0x40, 0x01, 0x01,  // tes
                                                  0x0F, 0x84};             // je (report path)
 constexpr size_t EntrySize = 0x38;
 
+constexpr u64 SparrowNullWrite = 0x7423DF;
+constexpr std::array<u8, 5> SparrowNullWriteSpan = {0x41, 0xC6, 0x45, 0x0C,
+                                                    0x01}; // mov byte [r13+0xc],1
+constexpr std::array<u8, 7> SparrowNullWriteNext = {0x41, 0x8B, 0x87, 0xBC,
+                                                    0x04, 0x00, 0x00}; // mov eax,[r15+0x4bc]
+
 bool g_skip_halt = false;
 alignas(16) std::array<u8, EntrySize> g_quiet_entry{}; // e+1 clear: the report-only branch
+alignas(16) std::array<u8, 32> g_sparrow_sink{};       // D1: safe write target when r13 == 0
+std::atomic<int> g_sparrow_logs{0};
 
 template <typename T>
 T Read(u64 address) {
     T v;
     std::memcpy(&v, reinterpret_cast<const void*>(address), sizeof(T));
     return v;
+}
+
+void PS4_SYSV_ABI OnSparrowNullWrite(D1DetourRegisters* regs, u64) {
+    if (regs->r13 != 0) {
+        return;
+    }
+    if (g_sparrow_logs.load(std::memory_order_relaxed) < 5 &&
+        g_sparrow_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+        LOG_WARNING(Core, "D1 Sparrow guard: null component at eboot+0x7423df; redirected write");
+    }
+    regs->r13 = reinterpret_cast<u64>(g_sparrow_sink.data());
 }
 
 void PS4_SYSV_ABI OnHitch(D1DetourRegisters* regs, u64) {
@@ -75,20 +99,33 @@ void PS4_SYSV_ABI OnHitch(D1DetourRegisters* regs, u64) {
 } // namespace
 
 void Install() {
-    const char* v = std::getenv("D1_HITCH_HALT");
-    if (v == nullptr || *v == '\0' || !Core::IsSupportedD1Build()) {
+    if (!Core::IsSupportedD1Build()) {
         return;
     }
-    g_skip_halt = std::strcmp(v, "0") == 0;
-    const auto* next = reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address + HitchHaltTest +
-                                                   HitchHaltTestSpan.size());
-    if (std::memcmp(next, HitchHaltTestNext.data(), HitchHaltTestNext.size()) != 0 ||
-        !InstallD1Detour(HitchHaltTest, HitchHaltTestSpan, OnHitch, true)) {
-        LOG_ERROR(Core, "D1 hitch detector: the 56578 halt test was not found; left alone");
+    if (const char* v = std::getenv("D1_HITCH_HALT"); v != nullptr && *v != '\0') {
+        g_skip_halt = std::strcmp(v, "0") == 0;
+        const auto* next = reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address +
+                                                       HitchHaltTest + HitchHaltTestSpan.size());
+        if (std::memcmp(next, HitchHaltTestNext.data(), HitchHaltTestNext.size()) != 0 ||
+            !InstallD1Detour(HitchHaltTest, HitchHaltTestSpan, OnHitch, true)) {
+            LOG_ERROR(Core, "D1 hitch detector: the 56578 halt test was not found; left alone");
+        } else {
+            LOG_INFO(Core, "D1 hitch detector: {}",
+                     g_skip_halt ? "halts skipped, reports kept" : "halts logged");
+        }
+    }
+    const char* sg = std::getenv("D1_SPARROW_NULL_GUARD");
+    if (sg != nullptr && std::strcmp(sg, "0") == 0) {
         return;
     }
-    LOG_INFO(Core, "D1 hitch detector: {}",
-             g_skip_halt ? "halts skipped, reports kept" : "halts logged");
+    const auto* next = reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address +
+                                                   SparrowNullWrite + SparrowNullWriteSpan.size());
+    if (std::memcmp(next, SparrowNullWriteNext.data(), SparrowNullWriteNext.size()) != 0 ||
+        !InstallD1Detour(SparrowNullWrite, SparrowNullWriteSpan, OnSparrowNullWrite, false)) {
+        LOG_ERROR(Core, "D1 Sparrow guard: 56578 write site was not found; left alone");
+        return;
+    }
+    LOG_INFO(Core, "D1 Sparrow guard: null component writes at eboot+0x7423df redirected");
 }
 
 } // namespace Core::D1Stability

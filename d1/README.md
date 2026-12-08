@@ -41,12 +41,43 @@ the updater turned off (a lab binary must not reach the network by itself). The 
 
 ### Linux
 
-Follow upstream's `documents/building-linux.md`, and configure with the same switches:
+The fork's CI builds `d1` on Ubuntu 24.04 on every push and pull request, once with Clang 19
+(`linux-sdl`, which also makes the AppImage) and once with GCC 14 (`linux-sdl-gcc`). These are the
+packages and commands those jobs use, so they are the tested set. For other distributions, see
+upstream's `documents/building-linux.md`.
+
+Packages (Ubuntu 24.04). Clang 19 comes from apt.llvm.org:
 
 ```
-cmake -S . -B build-d1 -G Ninja -DCMAKE_BUILD_TYPE=Release -DENABLE_DISCORD_RPC=ON -DENABLE_UPDATER=OFF
-cmake --build build-d1 --parallel
+wget -O - https://apt.llvm.org/llvm-snapshot.gpg.key | sudo apt-key add -
+sudo add-apt-repository 'deb http://apt.llvm.org/noble/ llvm-toolchain-noble-19 main'
+sudo apt-get update
+sudo apt install -y git cmake build-essential clang-19 mold libx11-dev libxext-dev libwayland-dev \
+    libdecor-0-dev libxkbcommon-dev libglfw3-dev libgles2-mesa-dev libfuse2 libasound2-dev \
+    libpulse-dev libopenal-dev libudev-dev libxcursor-dev libxi-dev libxss-dev libxtst-dev
 ```
+
+For GCC instead, install `gcc-14` in place of `clang-19` and skip the apt.llvm.org lines.
+
+Build with Clang:
+
+```
+git clone --recursive -b d1 https://github.com/p3n1cillin/d1reimagined-shadps4.git
+cd d1reimagined-shadps4
+cmake -S . -B build-d1 -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-19 -DCMAKE_CXX_COMPILER=clang++-19 \
+    -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=mold -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=mold \
+    -DENABLE_DISCORD_RPC=ON -DENABLE_UPDATER=OFF
+cmake --build build-d1 --parallel $(nproc)
+```
+
+With GCC, use `-DCMAKE_C_COMPILER=gcc-14 -DCMAKE_CXX_COMPILER=g++-14`. The result is
+`build-d1/shadps4`. CI also adds `-DCMAKE_INTERPROCEDURAL_OPTIMIZATION_RELEASE=ON` and ccache, which
+are optional. A build from a fork of this repository has the updater off anyway (`CMakeLists.txt`
+turns it off for anything but upstream's `main`).
+
+The Windows-only parts of the D1 mouse and keyboard code (`src/core/d1_native_mouse.cpp`) sit behind
+`_WIN32`, so they are left out of the Linux build. The Linux build has been compiled and unit-tested in CI. It has not yet been
+run against the game.
 
 ## Settings
 

@@ -26,6 +26,8 @@ void Setup(std::string_view shadps4_filename);
 void Switch(std::string_view game_filename, bool append_log);
 void Shutdown();
 void Flush();
+// D1 FORK-LOCAL: flush one class's logger after the messages it queued (async sink too).
+void FlushClass(Class log_class);
 void Terminate();
 void UpdateSinks();
 void UpdateLogLevels(std::string_view log_filter);

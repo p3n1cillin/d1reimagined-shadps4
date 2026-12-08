@@ -2900,6 +2900,9 @@ static void LogContained(Core::Net::D1Contained::LogLevel level, const std::stri
         LOG_ERROR(Lib_Net, "{}", message);
         break;
     }
+    // The launcher's boot script waits for these lines in the log file, which is otherwise written
+    // in 4 KiB blocks; the messages are few (startup, error, a bounded list of refusals).
+    Common::Log::FlushClass(Common::Log::Class::Lib_Net);
 }
 
 void RegisterLib(Core::Loader::SymbolsResolver* sym) {

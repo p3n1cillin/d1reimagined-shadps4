@@ -177,6 +177,14 @@ void Flush() {
     }
 }
 
+// D1 FORK-LOCAL: through the logger, so an async sink flushes after the queued messages.
+void FlushClass(Class log_class) {
+    const auto& logger = ALL_LOGGERS[static_cast<size_t>(log_class)];
+    if (logger != nullptr) {
+        logger->flush();
+    }
+}
+
 void UpdateSinks() {
     std::initializer_list<spdlog::sink_ptr> sinks{g_console_sink, g_shad_file_sink};
 

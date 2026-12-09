@@ -42,6 +42,10 @@
 #include "core/d1_weapon_timing.h"
 #include "core/memory/kernel.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace Core::D1FrameRate {
 
 namespace {
@@ -72,13 +76,40 @@ void Write(uintptr_t addr, T v) {
 
 // Tester build 0.1.9 crashed the host reading through a game global that held -1 (and one that held
 // a stale pointer) during a load or teardown. A pointer is used only when the whole span the caller
-// reads lies in mapped guest memory.
+// reads is in range of guest memory and, on Windows, committed and readable: a freed region inside
+// the guest range passes the range check alone.
 bool Mapped(uintptr_t addr, u64 size) {
     if (addr == 0 || size > UINTPTR_MAX - addr) {
         return false;
     }
     auto* memory = Core::Memory::Instance();
-    return memory != nullptr && memory->IsValidMapping(addr, size);
+    if (memory == nullptr || !memory->IsValidMapping(addr, size)) {
+        return false;
+    }
+#ifdef _WIN32
+    constexpr DWORD readable = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
+                               PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    uintptr_t at = addr;
+    const uintptr_t end = addr + size;
+    while (at < end) {
+        MEMORY_BASIC_INFORMATION info;
+        if (VirtualQuery(reinterpret_cast<const void*>(at), &info, sizeof(info)) == 0) {
+            return false;
+        }
+        if (info.State != MEM_COMMIT || info.Protect == 0 ||
+            (info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 || (info.Protect & readable) == 0) {
+            return false;
+        }
+        const uintptr_t next = reinterpret_cast<uintptr_t>(info.BaseAddress) + info.RegionSize;
+        if (next <= at) {
+            return false;
+        }
+        at = next;
+    }
+#else
+    // Other hosts: the range check only.
+#endif
+    return true;
 }
 
 // The pointer in the eboot global at vaddr, or 0 when it isn't mapped for size bytes. The first bad

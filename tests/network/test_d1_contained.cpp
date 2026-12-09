@@ -253,6 +253,68 @@ TEST(D1ContainedDestination, GuestAddressGoesToTheRelay) {
     EXPECT_EQ(out.sin_family, AF_INET);
 }
 
+TEST(D1ContainedLowPort, ConfigParsing) {
+    const auto build = [](const std::optional<std::string>& offset) {
+        return BuildConfig("127.77.0.2", std::nullopt, false, std::nullopt, offset);
+    };
+    EXPECT_EQ(build(std::nullopt).low_port_offset, 0u);
+    EXPECT_EQ(build("").low_port_offset, 0u);
+    EXPECT_EQ(build(" 20000 ").low_port_offset, 20000u);
+    EXPECT_EQ(build("1").low_port_offset, 1u);
+    EXPECT_EQ(build("64511").low_port_offset, 64511u);
+    for (const char* bad : {"0", "64512", "65535", "70000", "-1", "abc", "20k", "2 0", "099999"}) {
+        const Config c = build(bad);
+        EXPECT_EQ(c.mode, Mode::FailClosed) << bad;
+        EXPECT_EQ(c.error, std::string("D1_NET_LOW_PORT_OFFSET=") + bad +
+                               " is not a port offset (1..64511)");
+    }
+    // Off stays off: the knob only matters when D1_NET_CONTAINED is set.
+    EXPECT_EQ(BuildConfig(std::nullopt, std::nullopt, false, std::nullopt, "abc").mode, Mode::Off);
+}
+
+TEST(D1ContainedLowPort, DestinationPortsBelow1024MoveByTheOffset) {
+    const Config c =
+        BuildConfig("127.77.0.2", std::nullopt, false, std::nullopt, std::string("20000"));
+    ASSERT_EQ(c.mode, Mode::Contained);
+    sockaddr_in out{};
+    for (const auto [guest_port, host_port] :
+         {std::pair<u16, u16>{80, 20080}, {443, 20443}, {0, 20000}, {1023, 21023}}) {
+        ASSERT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), guest_port), &out));
+        EXPECT_EQ(Host32(out), Ip(127, 77, 0, 2));
+        EXPECT_EQ(ntohs(out.sin_port), host_port);
+    }
+    for (const u16 port : {1024, 3075, 31313}) {
+        ASSERT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), port), &out));
+        EXPECT_EQ(ntohs(out.sin_port), port);
+    }
+    ASSERT_TRUE(Translate(c, V4(LoopbackAddress, 80), &out));
+    EXPECT_EQ(ntohs(out.sin_port), 80);
+    ASSERT_TRUE(Translate(c, V4(0, 80), &out, true));
+    EXPECT_EQ(ntohs(out.sin_port), 80);
+    // Without the knob nothing moves.
+    ASSERT_TRUE(Translate(Contained(), V4(Ip(10, 77, 0, 2), 80), &out));
+    EXPECT_EQ(ntohs(out.sin_port), 80);
+}
+
+TEST(D1ContainedLowPort, RelayPortsShowAsTheGuestPort) {
+    const Config c =
+        BuildConfig("127.77.0.2", std::nullopt, false, std::nullopt, std::string("20000"));
+    for (const auto [host_port, guest_port] : {std::pair<u16, u16>{20080, 80},
+                                               {20443, 443},
+                                               {20000, 0},
+                                               {21023, 1023},
+                                               {21024, 21024},
+                                               {19999, 19999}}) {
+        sockaddr_in a = V4(Ip(127, 77, 0, 2), host_port);
+        TranslateToGuest(c, reinterpret_cast<sockaddr*>(&a), sizeof(a), false);
+        EXPECT_EQ(Host32(a), Ip(10, 77, 0, 2));
+        EXPECT_EQ(ntohs(a.sin_port), guest_port);
+    }
+    sockaddr_in bind_side = V4(Ip(127, 77, 0, 1), 20080); // the guest's own port is not shifted
+    TranslateToGuest(c, reinterpret_cast<sockaddr*>(&bind_side), sizeof(bind_side), false);
+    EXPECT_EQ(ntohs(bind_side.sin_port), 20080);
+}
+
 TEST(D1ContainedDestination, LoopbackIsUnchanged) {
     sockaddr_in out{};
     ASSERT_TRUE(Translate(Contained(), V4(LoopbackAddress, 8788), &out));

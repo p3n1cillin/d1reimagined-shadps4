@@ -39,8 +39,9 @@ struct Config {
     u32 guest = 0; // V
     u32 bind = 0;  // G: where guest binds go on the host
     std::unordered_set<std::string> names;
-    std::string error; // why FailClosed
+    std::string error;              // why FailClosed
     size_t ignored_hosts_lines = 0; // D1_NET_HOSTS lines that could not be used
+    u16 low_port_offset = 0;        // D1_NET_LOW_PORT_OFFSET: guest ports below 1024 go to port+N
 };
 
 inline constexpr u32 LoopbackAddress = 0x7f000001;
@@ -65,7 +66,8 @@ u32 BindAddressFor(u32 relay);
 // hosts_set: D1_NET_HOSTS was given; hosts_text is nullopt when it could not be read.
 Config BuildConfig(const std::optional<std::string>& contained,
                    const std::optional<std::string>& guest_ip, bool hosts_set,
-                   const std::optional<std::string>& hosts_text);
+                   const std::optional<std::string>& hosts_text,
+                   const std::optional<std::string>& low_port_offset = std::nullopt);
 std::string StartupMessage(const Config& config);
 
 enum class NameKind {
@@ -85,7 +87,8 @@ bool TranslateDestination(const Config& config, const sockaddr* addr, socklen_t 
                           sockaddr_storage* out, socklen_t* out_len);
 bool TranslateBind(const Config& config, const sockaddr* addr, socklen_t len, sockaddr_storage* out,
                    socklen_t* out_len);
-// B and G become V; with bound_any, G becomes 0.0.0.0, what the guest bound.
+// B and G become V; with bound_any, G becomes 0.0.0.0, what the guest bound. With a low port
+// offset, a port in [N, N+1023] on B is shown as the guest port it stands for (minus N).
 void TranslateToGuest(const Config& config, sockaddr* addr, socklen_t len, bool bound_any);
 
 // The emulator's own clients: a loopback literal, V (as B) or a D1_NET_HOSTS name (as B).

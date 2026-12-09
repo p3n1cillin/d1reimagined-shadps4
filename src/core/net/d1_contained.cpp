@@ -131,9 +131,15 @@ Config LoadFromEnvironment() {
             }
         }
     }
-    Config config = BuildConfig(contained, guest_ip, hosts_path.has_value(), hosts_text);
+    const auto low_port_offset = Getenv("D1_NET_LOW_PORT_OFFSET");
+    Config config =
+        BuildConfig(contained, guest_ip, hosts_path.has_value(), hosts_text, low_port_offset);
     if (config.mode == Mode::Contained) {
         Emit(LogLevel::Info, StartupMessage(config));
+        if (config.low_port_offset != 0) {
+            Emit(LogLevel::Info, "D1 contained network: ports below 1024 to the relay +" +
+                                     std::to_string(config.low_port_offset));
+        }
         if (config.ignored_hosts_lines != 0) {
             Emit(LogLevel::Warning,
                  "D1 contained network: " + std::to_string(config.ignored_hosts_lines) +
@@ -267,7 +273,8 @@ u32 BindAddressFor(u32 relay) {
 
 Config BuildConfig(const std::optional<std::string>& contained,
                    const std::optional<std::string>& guest_ip, bool hosts_set,
-                   const std::optional<std::string>& hosts_text) {
+                   const std::optional<std::string>& hosts_text,
+                   const std::optional<std::string>& low_port_offset) {
     Config config;
     if (!contained) {
         return config; // not set at all: off. Set but blank is an error.
@@ -289,6 +296,25 @@ Config BuildConfig(const std::optional<std::string>& contained,
     if (hosts_set && !hosts_text) {
         config.error = "D1_NET_HOSTS is set but cannot be read";
         return config;
+    }
+    if (low_port_offset && !Trim(*low_port_offset).empty()) {
+        const std::string_view text = Trim(*low_port_offset);
+        u32 offset = 0;
+        bool valid = text.size() <= 5;
+        for (const char c : text) {
+            if (c < '0' || c > '9') {
+                valid = false;
+                break;
+            }
+            offset = offset * 10 + static_cast<u32>(c - '0');
+        }
+        // 1023 + N must still be a port.
+        if (!valid || offset < 1 || offset > 64511) {
+            config.error =
+                "D1_NET_LOW_PORT_OFFSET=" + *low_port_offset + " is not a port offset (1..64511)";
+            return config;
+        }
+        config.low_port_offset = static_cast<u16>(offset);
     }
     config.relay = *relay;
     config.guest = *guest;
@@ -338,6 +364,12 @@ bool TranslateDestination(const Config& config, const sockaddr* addr, socklen_t 
         return false;
     }
     if (ip == config.guest) {
+        // D1 FORK-LOCAL: Linux keeps ports below 1024 for root, so under Wine/Proton the relay
+        // cannot bind them; the guest still connects to 80/443 and the relay listens at port+N.
+        const u32 host_port = ntohs(port);
+        if (config.low_port_offset != 0 && host_port < 1024) {
+            port = htons(static_cast<u16>(host_port + config.low_port_offset));
+        }
         MakeIpv4(config.relay, port, out, out_len);
         return true;
     }
@@ -381,7 +413,15 @@ void TranslateToGuest(const Config& config, sockaddr* addr, socklen_t len, bool 
     if (ip == config.bind && bound_any) {
         reinterpret_cast<sockaddr_in*>(addr)->sin_addr.s_addr = htonl(0);
     } else if (ip == config.relay || ip == config.bind) {
-        reinterpret_cast<sockaddr_in*>(addr)->sin_addr.s_addr = htonl(config.guest);
+        auto* in = reinterpret_cast<sockaddr_in*>(addr);
+        in->sin_addr.s_addr = htonl(config.guest);
+        // The inverse of the low port move in TranslateDestination, for the relay's address only.
+        const u32 host_port = ntohs(port);
+        if (ip == config.relay && config.low_port_offset != 0 &&
+            host_port >= config.low_port_offset &&
+            host_port <= static_cast<u32>(config.low_port_offset) + 1023) {
+            in->sin_port = htons(static_cast<u16>(host_port - config.low_port_offset));
+        }
     }
 }
 

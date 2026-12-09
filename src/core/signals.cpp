@@ -394,7 +394,7 @@ static void LogOtherGuestThreads() {
             base != 0 && snap.rip >= base + ProducerBegin && snap.rip < base + ProducerEnd;
         LOG_WARNING(Debug, "D1 guest fault thread: {} rip={:#x} rsp={:#x} rdi={:#x} r12={:#x}{}",
                     snap.name, snap.rip, snap.rsp, snap.rdi, snap.r12,
-                    in_producer ? " in producer 0x4d12b0..0x4d13a0" : "");
+                    in_producer ? " in producer 0x4d12b0..0x4d15d0" : "");
     }
 }
 

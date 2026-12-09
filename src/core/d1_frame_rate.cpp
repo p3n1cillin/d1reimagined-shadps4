@@ -40,6 +40,7 @@
 #include "core/d1_native_video.h"
 #include "core/d1_video.h"
 #include "core/d1_weapon_timing.h"
+#include "core/memory/kernel.h"
 
 namespace Core::D1FrameRate {
 
@@ -69,8 +70,44 @@ void Write(uintptr_t addr, T v) {
     std::memcpy(reinterpret_cast<void*>(addr), &v, sizeof(T));
 }
 
-uintptr_t Pointer(u64 vaddr) {
-    return static_cast<uintptr_t>(Read<u64>(MemoryPatcher::g_eboot_address + vaddr));
+// Tester build 0.1.9 crashed the host reading through a game global that held -1 (and one that held
+// a stale pointer) during a load or teardown. A pointer is used only when the whole span the caller
+// reads lies in mapped guest memory.
+bool Mapped(uintptr_t addr, u64 size) {
+    if (addr == 0 || size > UINTPTR_MAX - addr) {
+        return false;
+    }
+    auto* memory = Core::Memory::Instance();
+    return memory != nullptr && memory->IsValidMapping(addr, size);
+}
+
+// The pointer in the eboot global at vaddr, or 0 when it isn't mapped for size bytes. The first bad
+// value seen for each kind is logged once.
+uintptr_t Pointer(u64 vaddr, u64 size) {
+    const uintptr_t p = static_cast<uintptr_t>(Read<u64>(MemoryPatcher::g_eboot_address + vaddr));
+    if (p == 0) {
+        return 0;
+    }
+    if (Mapped(p, size)) {
+        return p;
+    }
+    static std::array<std::atomic<bool>, 3> warned{};
+    const size_t kind = vaddr == CadencePtr ? 0 : vaddr == ClockPtr ? 1 : 2;
+    if (!warned[kind].exchange(true)) {
+        LOG_WARNING(Lib_VideoOut,
+                    "D1_FPS: game pointer at eboot+{:#x} is {:#x}, not mapped guest memory; "
+                    "skipping until it is",
+                    vaddr, static_cast<u64>(p));
+    }
+    return 0;
+}
+
+uintptr_t CadenceTable() {
+    return Pointer(CadencePtr, 0x48);
+}
+
+uintptr_t ClockBlock() {
+    return Pointer(ClockPtr, 0x10);
 }
 
 // D1_OUTER_CADENCE_FOLLOW=1: the 60 Hz client patch points the present deadline (0x594A3B) at the
@@ -114,8 +151,8 @@ void Hold() {
     uintptr_t table = 0, clock = 0;
     while (table == 0 || clock == 0 || Read<u64>(table + 0x38) == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        table = Pointer(CadencePtr);
-        clock = Pointer(ClockPtr);
+        table = CadenceTable();
+        clock = ClockBlock();
     }
     u32 rate = g_setting == 0 ? UncappedStart : target; // uncapped climbs from 60
     Apply(table, clock, rate);
@@ -136,8 +173,8 @@ void Hold() {
     auto ceiling_set = std::chrono::steady_clock::now();
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
-        table = Pointer(CadencePtr);
-        clock = Pointer(ClockPtr);
+        table = CadenceTable();
+        clock = ClockBlock();
         if (table == 0 || clock == 0) {
             continue;
         }
@@ -263,8 +300,8 @@ void HoldFast() {
     uintptr_t table = 0, clock = 0;
     while (table == 0 || clock == 0 || Read<u64>(table + 0x38) == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        table = Pointer(CadencePtr);
-        clock = Pointer(ClockPtr);
+        table = CadenceTable();
+        clock = ClockBlock();
     }
     u32 rate = std::max(target, floor_rate);
     Apply(table, clock, rate);
@@ -286,8 +323,8 @@ void HoldFast() {
     auto report_at = Clock::now();
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        table = Pointer(CadencePtr);
-        clock = Pointer(ClockPtr);
+        table = CadenceTable();
+        clock = ClockBlock();
         if (table == 0 || clock == 0) {
             continue;
         }
@@ -408,8 +445,8 @@ void HoldFollow() {
     uintptr_t table = 0, clock = 0;
     while (table == 0 || clock == 0 || Read<u64>(table + 0x38) == 0) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
-        table = Pointer(CadencePtr);
-        clock = Pointer(ClockPtr);
+        table = CadenceTable();
+        clock = ClockBlock();
     }
     u32 cadence = std::max(static_cast<u32>(setting), floor_rate);
     u32 clock_rate = cadence;
@@ -434,8 +471,8 @@ void HoldFollow() {
     auto report_at = Clock::now();
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        table = Pointer(CadencePtr);
-        clock = Pointer(ClockPtr);
+        table = CadenceTable();
+        clock = ClockBlock();
         if (table == 0 || clock == 0) {
             continue;
         }
@@ -557,7 +594,7 @@ float* SavedXmm(D1DetourRegisters* regs, int i) {
 }
 
 float StepScale() {
-    const uintptr_t clock = Pointer(ClockPtr);
+    const uintptr_t clock = ClockBlock();
     const u32 n = clock != 0 ? Read<u32>(clock + 0x04) : 0;
     return n != 0 ? 30.0f / static_cast<float>(n) : 1.0f;
 }
@@ -591,9 +628,9 @@ void PS4_SYSV_ABI ScaleTakeoffBoost(D1DetourRegisters* regs, u64) {
     // on every airborne tick. Read g from the same native globals as 0x4DAA60 (+0 * +0x10 on
     // ascent), not a measured height or a guessed gravity. Walking, ledge drops, and falls that
     // did not start with a jump never execute this takeoff-only path. At 30 this is exactly zero.
-    const uintptr_t clock = Pointer(ClockPtr);
+    const uintptr_t clock = ClockBlock();
     const u32 n = clock != 0 ? Read<u32>(clock + 0x04) : 0;
-    const uintptr_t gravity = Pointer(0x2647D10);
+    const uintptr_t gravity = Pointer(0x2647D10, 0x14);
     if (n > 30 && gravity != 0) {
         const float gravity_scale = Read<float>(gravity + 0x10);
         // 0x6F5B88 multiplies the final boost by sqrt(gravity_scale), so account for it here.
@@ -612,7 +649,7 @@ void PS4_SYSV_ABI ScaleHeldBoost(D1DetourRegisters* regs, u64) {
     }
     // r13 is the native controller in 0x6F58A0; +0x1C0 is its held-tick count. The curve has
     // already been sampled at floor(held*30/N), so only its first subtick supplies the impulse.
-    const uintptr_t clock = Pointer(ClockPtr);
+    const uintptr_t clock = ClockBlock();
     const u32 n = clock != 0 ? Read<u32>(clock + 0x04) : 0;
     const s32 held = Read<s32>(static_cast<uintptr_t>(regs->r13) + 0x1C0);
     if (!JumpImpulseDue(held, n)) {
@@ -626,7 +663,7 @@ constexpr u64 WeaponGate = 0x6FEF7D;
 constexpr std::array<u8, 6> WeaponGateSpan = {0x2B, 0x83, 0x34, 0x14, 0x00, 0x00};
 
 void PS4_SYSV_ABI ScaleWeaponInterval(D1DetourRegisters* regs, u64) {
-    const uintptr_t clock = Pointer(ClockPtr);
+    const uintptr_t clock = ClockBlock();
     const u32 rate = clock != 0 ? Read<u32>(clock + 0x04) : 0;
     if (rate <= 30 || rate % 30 == 0) {
         return;
@@ -662,7 +699,7 @@ void FollowTickImmediates() {
     u32 written = 30;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        const uintptr_t clock = Pointer(ClockPtr);
+        const uintptr_t clock = ClockBlock();
         const u32 n = clock != 0 ? Read<u32>(clock + 0x04) : 0;
         if (n != 0 && n != written) {
             WriteTickImmediates(n);

@@ -119,7 +119,7 @@ NpHandler::GameCustomDataResult NpHandler::SendGameCustomData(s32 user_id,
          item.thumbnail.size(), true);
     body += "--" + boundary + "--\r\n";
 
-    httplib::Client cli(base_url);
+    httplib::Client cli(Core::Net::D1Contained::ContainedBaseUrl(base_url)); // D1 FORK-LOCAL
     // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
     if (!Core::Net::D1Contained::ContainHttpClient(cli, base_url)) {
         result.message = "offline";
@@ -128,6 +128,9 @@ NpHandler::GameCustomDataResult NpHandler::SendGameCustomData(s32 user_id,
     cli.set_connection_timeout(5);
     cli.set_read_timeout(20);
     httplib::Headers headers = {{"Authorization", "Bearer " + token}};
+    if (const auto host_header = Core::Net::D1Contained::ContainedHostHeader(base_url)) {
+        headers.emplace("Host", *host_header); // D1 FORK-LOCAL: original authority, moved port
+    }
     if (!languages.empty()) {
         headers.emplace("Accept-Language", languages);
     }
@@ -158,7 +161,7 @@ NpHandler::GameCustomDataResult NpHandler::ListReceivedGameCustomData(
     }
     const std::string lang = np_language.empty() ? UserLanguage(user_id) : np_language;
 
-    httplib::Client cli(base_url);
+    httplib::Client cli(Core::Net::D1Contained::ContainedBaseUrl(base_url)); // D1 FORK-LOCAL
     // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
     if (!Core::Net::D1Contained::ContainHttpClient(cli, base_url)) {
         result.message = "offline";
@@ -166,8 +169,10 @@ NpHandler::GameCustomDataResult NpHandler::ListReceivedGameCustomData(
     }
     cli.set_connection_timeout(5);
     cli.set_read_timeout(10);
-    const httplib::Headers headers = {{"Authorization", "Bearer " + token},
-                                      {"Accept-Language", lang}};
+    httplib::Headers headers = {{"Authorization", "Bearer " + token}, {"Accept-Language", lang}};
+    if (const auto host_header = Core::Net::D1Contained::ContainedHostHeader(base_url)) {
+        headers.emplace("Host", *host_header); // D1 FORK-LOCAL: original authority, moved port
+    }
     const auto list = cli.Get("/v1/users/me/gameCustomData/items?fields=@default,fromUser,"
                               "attachmentDetail,gameDataDetail&limit=100",
                               headers);

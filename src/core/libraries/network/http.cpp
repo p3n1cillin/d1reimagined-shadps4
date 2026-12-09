@@ -866,7 +866,7 @@ static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_
             (plan.scheme == "http" && plan.port != 80)) {
             base_url += ":" + std::to_string(plan.port);
         }
-        httplib::Client cli(base_url);
+        httplib::Client cli(Core::Net::D1Contained::ContainedBaseUrl(base_url));
         // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
         if (!Core::Net::D1Contained::ContainHttpClient(cli, base_url)) {
             SynthesizeTransportFailureResponse(out_res);
@@ -918,6 +918,11 @@ static s32 RunRealHttpRequest(const SendRequestPlan& plan_in, HttpResponse& out_
         }
         if (plan.settings.accept_encoding_gzip && !game_set_accept_encoding) {
             headers.emplace("Accept-Encoding", "gzip");
+        }
+        // D1 FORK-LOCAL: the client dials a moved low port, but the server sees the original Host.
+        if (const auto host_header = Core::Net::D1Contained::ContainedHostHeader(base_url);
+            host_header && !headers.contains("Host")) {
+            headers.emplace("Host", *host_header);
         }
 
         const char* body_ptr =

@@ -315,6 +315,44 @@ TEST(D1ContainedLowPort, RelayPortsShowAsTheGuestPort) {
     EXPECT_EQ(ntohs(bind_side.sin_port), 20080);
 }
 
+TEST(D1ContainedLowPort, EmulatorClientUrlsMoveToTheRelayPorts) {
+    const Config c = BuildConfig("127.77.0.2", std::nullopt, true, Hosts, std::string("20000"));
+    OverrideForTesting(&c);
+    EXPECT_EQ(ContainedBaseUrl("https://signon.example.net"), "https://signon.example.net:20443");
+    EXPECT_EQ(ContainedBaseUrl("http://signon.example.net"), "http://signon.example.net:20080");
+    EXPECT_EQ(ContainedBaseUrl("http://signon.example.net:80"), "http://signon.example.net:20080");
+    EXPECT_EQ(ContainedBaseUrl("http://signon.example.net:8"), "http://signon.example.net:20008");
+    EXPECT_EQ(ContainedBaseUrl("https://10.77.0.2"), "https://10.77.0.2:20443");
+    EXPECT_EQ(ContainedBaseUrl("http://10.77.0.2/manifest.bin?x=1"),
+              "http://10.77.0.2:20080/manifest.bin?x=1");
+    // Unchanged: a port of 1024 or more, a host that does not go to the relay, loopback, IPv6.
+    for (const char* same :
+         {"https://signon.example.net:8443", "http://signon.example.net:1024",
+          "https://www.example.com", "http://127.0.0.1:80", "http://localhost", "http://[::1]:80",
+          "http://[::1]", "signon.example.net", "ftp://signon.example.net"}) {
+        EXPECT_EQ(ContainedBaseUrl(same), same) << same;
+    }
+    EXPECT_EQ(ContainedHostHeader("https://signon.example.net"), "signon.example.net");
+    EXPECT_EQ(ContainedHostHeader("http://signon.example.net:8"), "signon.example.net:8");
+    EXPECT_EQ(ContainedHostHeader("http://10.77.0.2"), "10.77.0.2");
+    EXPECT_FALSE(ContainedHostHeader("https://signon.example.net:8443"));
+    EXPECT_FALSE(ContainedHostHeader("https://www.example.com"));
+    EXPECT_FALSE(ContainedHostHeader("http://127.0.0.1"));
+    OverrideForTesting(nullptr);
+
+    const Config no_offset = BuildConfig("127.77.0.2", std::nullopt, true, Hosts);
+    OverrideForTesting(&no_offset);
+    EXPECT_EQ(ContainedBaseUrl("https://signon.example.net"), "https://signon.example.net");
+    EXPECT_FALSE(ContainedHostHeader("https://signon.example.net"));
+    OverrideForTesting(nullptr);
+
+    const Config off;
+    OverrideForTesting(&off);
+    EXPECT_EQ(ContainedBaseUrl("https://signon.example.net"), "https://signon.example.net");
+    EXPECT_FALSE(ContainedHostHeader("https://signon.example.net"));
+    OverrideForTesting(nullptr);
+}
+
 TEST(D1ContainedDestination, LoopbackIsUnchanged) {
     sockaddr_in out{};
     ASSERT_TRUE(Translate(Contained(), V4(LoopbackAddress, 8788), &out));

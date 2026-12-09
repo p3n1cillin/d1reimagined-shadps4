@@ -96,6 +96,14 @@ void TranslateToGuest(const Config& config, sockaddr* addr, socklen_t len, bool 
 std::optional<std::string> EmulatorConnectAddress(const Config& config, std::string_view host);
 std::optional<std::string> UrlHost(std::string_view url);
 
+// With a low port offset, scheme://host[:port][path] for a host that goes to the relay and whose
+// effective port (explicit, else 80/443) is below 1024 gets port+N; anything else is returned as
+// given. Build the client from this and pass the ORIGINAL URL to ContainHttpClient.
+std::string ContainedBaseUrl(std::string_view base_url);
+// The original authority ("name" or "name:port") for the Host header, only when ContainedBaseUrl
+// moved the port; nullopt otherwise.
+std::optional<std::string> ContainedHostHeader(std::string_view base_url);
+
 std::string Describe(const sockaddr* addr, socklen_t len);
 
 // Distinct refused destinations: each is logged once, up to 64, then one overflow notice.

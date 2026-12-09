@@ -99,7 +99,7 @@ bool NpHandler::SendSessionInvitation(s32 user_id, const std::string& session_id
     const std::string path = "/v1/sessions/" + session_id + "/invitations";
     const std::string content_type = "multipart/mixed; boundary=" + boundary;
 
-    httplib::Client cli(base_url);
+    httplib::Client cli(Core::Net::D1Contained::ContainedBaseUrl(base_url)); // D1 FORK-LOCAL
     // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
     if (!Core::Net::D1Contained::ContainHttpClient(cli, base_url)) {
         LOG_ERROR(NpHandler, "POST {} not sent: network contained", path);
@@ -107,7 +107,10 @@ bool NpHandler::SendSessionInvitation(s32 user_id, const std::string& session_id
     }
     cli.set_connection_timeout(5);
     cli.set_read_timeout(10);
-    const httplib::Headers headers = {{"Authorization", "Bearer " + token}};
+    httplib::Headers headers = {{"Authorization", "Bearer " + token}};
+    if (const auto host_header = Core::Net::D1Contained::ContainedHostHeader(base_url)) {
+        headers.emplace("Host", *host_header); // D1 FORK-LOCAL: original authority, moved port
+    }
     const auto res = cli.Post(path.c_str(), headers, body, content_type.c_str());
     if (!res) {
         LOG_ERROR(NpHandler, "POST {} failed (no response)", path);

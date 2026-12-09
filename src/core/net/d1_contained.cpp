@@ -416,6 +416,7 @@ void TranslateToGuest(const Config& config, sockaddr* addr, socklen_t len, bool 
         auto* in = reinterpret_cast<sockaddr_in*>(addr);
         in->sin_addr.s_addr = htonl(config.guest);
         // The inverse of the low port move in TranslateDestination, for the relay's address only.
+        // N must keep [N, N+1023] clear of the relay's own ports (20000 does).
         const u32 host_port = ntohs(port);
         if (ip == config.relay && config.low_port_offset != 0 &&
             host_port >= config.low_port_offset &&
@@ -504,6 +505,110 @@ std::optional<std::string> EmulatorConnectAddress(const Config& config, std::str
         return FormatIpv4(config.relay);
     }
     return std::nullopt;
+}
+
+namespace {
+
+// The pieces of scheme://host[:port][path] that ContainedBaseUrl needs.
+struct UrlParts {
+    std::string_view scheme;
+    std::string_view host_text; // as written, brackets included
+    std::string_view path;      // from the first of "/?#", or empty
+    std::optional<u32> port;    // explicit port
+    u32 effective_port = 0;
+};
+
+std::optional<UrlParts> SplitBaseUrl(std::string_view url) {
+    const size_t scheme_end = url.find("://");
+    if (scheme_end == std::string_view::npos) {
+        return std::nullopt;
+    }
+    UrlParts parts;
+    parts.scheme = url.substr(0, scheme_end);
+    if (parts.scheme != "http" && parts.scheme != "https") {
+        return std::nullopt;
+    }
+    url.remove_prefix(scheme_end + 3);
+    const size_t authority_end = url.find_first_of("/?#");
+    std::string_view authority = url.substr(0, authority_end);
+    parts.path =
+        authority_end == std::string_view::npos ? std::string_view{} : url.substr(authority_end);
+    size_t colon = std::string_view::npos;
+    if (!authority.empty() && authority.front() == '[') {
+        const size_t close = authority.find(']');
+        if (close == std::string_view::npos) {
+            return std::nullopt;
+        }
+        if (close + 1 < authority.size()) {
+            colon = close + 1;
+        }
+    } else {
+        colon = authority.find(':');
+    }
+    parts.host_text = authority.substr(0, colon);
+    if (colon != std::string_view::npos) {
+        const std::string_view digits = authority.substr(colon + 1);
+        if (authority[colon] != ':' || digits.empty() || digits.size() > 5) {
+            return std::nullopt;
+        }
+        u32 value = 0;
+        for (const char c : digits) {
+            if (c < '0' || c > '9') {
+                return std::nullopt;
+            }
+            value = value * 10 + static_cast<u32>(c - '0');
+        }
+        if (value > 65535) {
+            return std::nullopt;
+        }
+        parts.port = value;
+    }
+    parts.effective_port = parts.port ? *parts.port : (parts.scheme == "https" ? 443 : 80);
+    return parts;
+}
+
+// Set when the URL names the relay and its port would be moved by the low port offset.
+std::optional<UrlParts> MovedUrl(const Config& config, std::string_view base_url) {
+    if (config.mode != Mode::Contained || config.low_port_offset == 0) {
+        return std::nullopt;
+    }
+    const auto parts = SplitBaseUrl(base_url);
+    if (!parts || parts->effective_port >= 1024 ||
+        UrlHost(base_url) != std::string(parts->host_text)) {
+        return std::nullopt;
+    }
+    const auto address = EmulatorConnectAddress(config, parts->host_text);
+    if (!address || *address != FormatIpv4(config.relay)) {
+        return std::nullopt;
+    }
+    return parts;
+}
+
+} // namespace
+
+std::string ContainedBaseUrl(std::string_view base_url) {
+    const Config& config = Active();
+    const auto parts = MovedUrl(config, base_url);
+    if (!parts) {
+        return std::string(base_url);
+    }
+    // D1 FORK-LOCAL: the emulator's own clients take the same low port move as guest sockets.
+    return std::string(parts->scheme) + "://" + std::string(parts->host_text) + ':' +
+           std::to_string(parts->effective_port + config.low_port_offset) +
+           std::string(parts->path);
+}
+
+std::optional<std::string> ContainedHostHeader(std::string_view base_url) {
+    const auto parts = MovedUrl(Active(), base_url);
+    if (!parts) {
+        return std::nullopt;
+    }
+    // What the client would send for the original URL: the port only when not the default.
+    std::string authority(parts->host_text);
+    if (parts->port && *parts->port != (parts->scheme == "https" ? 443u : 80u)) {
+        authority += ':' + std::to_string(*parts->port);
+    }
+    return authority;
 }
 
 std::string Describe(const sockaddr* addr, socklen_t len) {

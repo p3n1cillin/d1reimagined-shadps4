@@ -67,7 +67,7 @@ std::vector<u8> DownloadPng(const std::string& url) {
         LOG_WARNING(NpHandler, "profile: unusable avatar URL '{}'", url);
         return {};
     }
-    httplib::Client img(origin);
+    httplib::Client img(Core::Net::D1Contained::ContainedBaseUrl(origin)); // D1 FORK-LOCAL
     // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
     if (!Core::Net::D1Contained::ContainHttpClient(img, origin)) {
         return {};
@@ -81,7 +81,11 @@ std::vector<u8> DownloadPng(const std::string& url) {
 #endif
     std::vector<u8> png;
     bool too_large = false;
-    const auto got = img.Get(path, [&](const char* data, size_t len) {
+    httplib::Headers img_headers;
+    if (const auto host_header = Core::Net::D1Contained::ContainedHostHeader(origin)) {
+        img_headers.emplace("Host", *host_header); // D1 FORK-LOCAL: original authority, moved port
+    }
+    const auto got = img.Get(path, img_headers, [&](const char* data, size_t len) {
         if (png.size() + len > MaxAvatarBytes) {
             too_large = true;
             return false;
@@ -119,7 +123,7 @@ NpHandler::ProfileCard NpHandler::FetchProfileCard(s32 user_id, const std::strin
         LOG_WARNING(NpHandler, "'{}' is not an online ID or account ID", target);
         return card;
     }
-    httplib::Client api(base_url);
+    httplib::Client api(Core::Net::D1Contained::ContainedBaseUrl(base_url)); // D1 FORK-LOCAL
     // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
     if (!Core::Net::D1Contained::ContainHttpClient(api, base_url)) {
         return card;
@@ -128,7 +132,11 @@ NpHandler::ProfileCard NpHandler::FetchProfileCard(s32 user_id, const std::strin
     api.set_read_timeout(10);
     const std::string path =
         "/v1/users/" + target + "/profile?fields=user,avatarUrl,relation&avatarSize=m";
-    const auto res = api.Get(path, {{"Authorization", "Bearer " + token}});
+    httplib::Headers headers = {{"Authorization", "Bearer " + token}};
+    if (const auto host_header = Core::Net::D1Contained::ContainedHostHeader(base_url)) {
+        headers.emplace("Host", *host_header); // D1 FORK-LOCAL: original authority, moved port
+    }
+    const auto res = api.Get(path, headers);
     if (!res || res->status != 200) {
         LOG_WARNING(NpHandler, "lookup of '{}' failed (HTTP {})", target, res ? res->status : 0);
         return card;
@@ -163,7 +171,7 @@ bool NpHandler::SendGriefReport(s32 user_id, const std::string& account_id,
                     !token.empty(), account_id, items.size());
         return false;
     }
-    httplib::Client api(base_url);
+    httplib::Client api(Core::Net::D1Contained::ContainedBaseUrl(base_url)); // D1 FORK-LOCAL
     // D1 FORK-LOCAL: contained network, offline unless loopback or a D1_NET_HOSTS name.
     if (!Core::Net::D1Contained::ContainHttpClient(api, base_url)) {
         return false;
@@ -171,8 +179,12 @@ bool NpHandler::SendGriefReport(s32 user_id, const std::string& account_id,
     api.set_connection_timeout(5);
     api.set_read_timeout(10);
     const std::string body = json{{"items", items}}.dump();
-    const auto res = api.Post("/v1/users/" + account_id + "/griefReport",
-                              {{"Authorization", "Bearer " + token}}, body, "application/json");
+    httplib::Headers headers = {{"Authorization", "Bearer " + token}};
+    if (const auto host_header = Core::Net::D1Contained::ContainedHostHeader(base_url)) {
+        headers.emplace("Host", *host_header); // D1 FORK-LOCAL: original authority, moved port
+    }
+    const auto res =
+        api.Post("/v1/users/" + account_id + "/griefReport", headers, body, "application/json");
     if (!res || res->status != 204) {
         LOG_WARNING(NpHandler, "grief report about '{}' failed (HTTP {})", account_id,
                     res ? res->status : 0);

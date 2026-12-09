@@ -133,12 +133,13 @@ uintptr_t Pointer(u64 vaddr, u64 size) {
     return 0;
 }
 
+// The spans are what this file reads: the table up to its +0x40 u64, the clock up to its +0x0C u32.
 uintptr_t CadenceTable() {
-    return Pointer(CadencePtr, 0x48);
+    return Pointer(CadencePtr, 0x40 + sizeof(u64));
 }
 
 uintptr_t ClockBlock() {
-    return Pointer(ClockPtr, 0x10);
+    return Pointer(ClockPtr, 0x0C + sizeof(u32));
 }
 
 // D1_OUTER_CADENCE_FOLLOW=1: the 60 Hz client patch points the present deadline (0x594A3B) at the

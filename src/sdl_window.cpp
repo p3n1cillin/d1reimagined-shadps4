@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <cstdlib>
+#include <cstring>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
@@ -366,13 +368,32 @@ static bool D1PassThroughOverlay(const SDL_Event& event) {
 }
 
 // D1: a keyboard press, mouse press, wheel or motion event while the game window lacks input focus.
+// D1_FOCUS_INPUT_GATE=0 turns it off (the lab posts keys to an unfocused window); only in D1 mode.
+// Replay events (InjectedDeviceId) always pass.
+bool D1FocusGateOn() {
+    if (!Core::D1Video::IsEnabled()) {
+        return false;
+    }
+    static const bool on = [] {
+        const char* v = std::getenv("D1_FOCUS_INPUT_GATE");
+        const bool enabled = v == nullptr || std::strcmp(v, "0") != 0;
+        LOG_INFO(Input, "D1 input: focus gate {}",
+                 enabled ? "on (keyboard and mouse ignored while unfocused; D1_FOCUS_INPUT_GATE=0 "
+                           "turns it off)"
+                         : "off");
+        return enabled;
+    }();
+    return on;
+}
+
 static bool D1IsUnfocusedPress(SDL_Window* window, const SDL_Event& event) {
     switch (event.type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_MOUSE_WHEEL:
     case SDL_EVENT_MOUSE_MOTION:
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        return (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) == 0;
+        return D1FocusGateOn() && D1IsLiveInput(event) &&
+               (SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS) == 0;
     default:
         return false;
     }
@@ -401,7 +422,9 @@ void WindowSDL::WaitEvent() {
         Core::D1Qol::SetFocus(event.type == SDL_EVENT_WINDOW_FOCUS_GAINED); // D1
         Core::D1PlayTrace::NoteFocus(event.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
     }
-    if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+    if ((event.type == SDL_EVENT_WINDOW_FOCUS_GAINED ||
+         event.type == SDL_EVENT_WINDOW_FOCUS_LOST) &&
+        D1FocusGateOn()) {
         // D1: keyboard and mouse reach the game only while its window has focus. SDL releases
         // every held key and button on focus loss; those releases (and no presses) still pass.
         LOG_INFO(Input, "D1 input: focus {}; keyboard and mouse {}",

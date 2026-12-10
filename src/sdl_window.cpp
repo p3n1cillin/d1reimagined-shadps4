@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
 #include <SDL3/SDL_events.h>
 #include <SDL3/SDL_hints.h>
 #include <SDL3/SDL_init.h>
+#include <SDL3/SDL_keyboard.h>
+#include <SDL3/SDL_mouse.h>
 #include <SDL3/SDL_properties.h>
 #include <SDL3/SDL_timer.h>
 #include <SDL3/SDL_video.h>
@@ -55,6 +58,117 @@ static void D1NoteResolution(SDL_Window* window, int width, int height) {
         mode = SDL_GetWindowFullscreenMode(window) != nullptr ? "fullscreen" : "borderless";
     }
     Core::D1PlayTrace::NoteResolution(width, height, mode);
+}
+
+// D1: play trace raw input. Live key, button, wheel and motion events are recorded (never text
+// entry), and during a replay they are dropped in favour of the recorded ones, which the replay
+// thread pushes marked with InjectedDeviceId.
+static SDL_Window* g_trace_window = nullptr;
+static std::atomic<float> g_trace_cursor_x{0.0f};
+static std::atomic<float> g_trace_cursor_y{0.0f};
+
+static bool D1IsLiveInput(const SDL_Event& event) {
+    switch (event.type) {
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        return event.key.which != Core::D1PlayTrace::InjectedDeviceId;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        return event.button.which != Core::D1PlayTrace::InjectedDeviceId;
+    case SDL_EVENT_MOUSE_MOTION:
+        return event.motion.which != Core::D1PlayTrace::InjectedDeviceId;
+    case SDL_EVENT_MOUSE_WHEEL:
+        return event.wheel.which != Core::D1PlayTrace::InjectedDeviceId;
+    case SDL_EVENT_TEXT_INPUT:
+    case SDL_EVENT_TEXT_EDITING:
+        return true;
+    default:
+        return false;
+    }
+}
+
+static void D1TraceInput(SDL_Window* window, const SDL_Event& event) {
+    const SDL_WindowID id = SDL_GetWindowID(window);
+    switch (event.type) {
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        if (event.key.windowID == id && !event.key.repeat && !SDL_TextInputActive(window) &&
+            !ImGui::GetIO().WantTextInput) {
+            Core::D1PlayTrace::NoteKey(SDL_GetKeyName(event.key.key), event.key.down);
+        }
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (event.button.windowID == id) {
+            Core::D1PlayTrace::NoteMouseButton(event.button.button, event.button.down);
+        }
+        break;
+    case SDL_EVENT_MOUSE_WHEEL:
+        if (event.wheel.windowID == id) {
+            Core::D1PlayTrace::NoteWheel(event.wheel.y);
+        }
+        break;
+    case SDL_EVENT_MOUSE_MOTION:
+        if (event.motion.windowID == id && !SDL_GetWindowRelativeMouseMode(window)) {
+            Core::D1PlayTrace::NoteCursor(event.motion.x, event.motion.y);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static void SDLCALL D1WarpCursor(void*) {
+    SDL_WarpMouseInWindow(g_trace_window, g_trace_cursor_x.load(), g_trace_cursor_y.load());
+}
+
+// Runs on the replay thread: SDL_PushEvent is thread-safe; the cursor warp goes to the main thread.
+static void D1InjectInput(const Core::D1PlayTrace::InputEvent& e) {
+    using Kind = Core::D1PlayTrace::InputEvent::Kind;
+    const SDL_WindowID id = SDL_GetWindowID(g_trace_window);
+    const SDL_MouseID which = Core::D1PlayTrace::InjectedDeviceId;
+    SDL_Event event{};
+    switch (e.kind) {
+    case Kind::Key: {
+        const SDL_Keycode key = SDL_GetKeyFromName(e.key.c_str());
+        if (key == SDLK_UNKNOWN) {
+            return;
+        }
+        event.type = e.down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+        event.key.windowID = id;
+        event.key.which = which;
+        event.key.key = key;
+        event.key.scancode = SDL_GetScancodeFromKey(key, nullptr);
+        event.key.down = e.down;
+        break;
+    }
+    case Kind::MouseButton:
+        event.type = e.down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+        event.button.windowID = id;
+        event.button.which = which;
+        event.button.button = static_cast<Uint8>(e.button);
+        event.button.down = e.down;
+        event.button.clicks = 1;
+        event.button.x = g_trace_cursor_x.load();
+        event.button.y = g_trace_cursor_y.load();
+        break;
+    case Kind::Wheel:
+        event.type = SDL_EVENT_MOUSE_WHEEL;
+        event.wheel.windowID = id;
+        event.wheel.which = which;
+        event.wheel.y = e.dy;
+        event.wheel.integer_y = static_cast<Sint32>(e.dy);
+        event.wheel.direction = SDL_MOUSEWHEEL_NORMAL;
+        event.wheel.mouse_x = g_trace_cursor_x.load();
+        event.wheel.mouse_y = g_trace_cursor_y.load();
+        break;
+    case Kind::Cursor:
+        g_trace_cursor_x.store(e.x);
+        g_trace_cursor_y.store(e.y);
+        SDL_RunOnMainThread(D1WarpCursor, nullptr, false);
+        return;
+    }
+    SDL_PushEvent(&event);
 }
 
 static OrbisPadButtonDataOffset SDLGamepadToOrbisButton(u8 button) {
@@ -171,6 +285,8 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     // the cached size so the first swapchain and the splashscreen use the real drawable size.
     SDL_GetWindowSizeInPixels(window, &width, &height);
     D1NoteResolution(window, width, height);
+    g_trace_window = window;
+    Core::D1PlayTrace::SetInputInjector(D1InjectInput);
 
     SDL_InitSubSystem(SDL_INIT_GAMEPAD);
 
@@ -255,6 +371,13 @@ void WindowSDL::WaitEvent() {
 
     if (!SDL_WaitEvent(&event)) {
         return;
+    }
+
+    if (Core::D1PlayTrace::ReplayActive() && D1IsLiveInput(event)) {
+        return; // D1: a replay stands in for the live keyboard and mouse
+    }
+    if (Core::D1PlayTrace::Enabled()) {
+        D1TraceInput(window, event);
     }
 
     if (event.type == SDL_EVENT_MOUSE_MOTION) {

@@ -68,6 +68,15 @@ double g_md_y = 0.0;
 std::atomic<std::uint32_t> g_live_act{0};
 
 std::vector<Sample> g_replay;
+std::vector<InputEvent> g_replay_input;
+std::thread g_replay_thread;
+std::atomic<bool> g_stop_replay{false};
+std::atomic<InputInjector> g_injector{nullptr};
+std::atomic<float> g_cursor_x{0.0f};
+std::atomic<float> g_cursor_y{0.0f};
+std::atomic<bool> g_cursor_dirty{false};
+int g_cursor_sent_x = -1;
+int g_cursor_sent_y = -1;
 std::atomic<bool> g_replay_active{false};
 std::atomic<std::uint32_t> g_replay_act{0};
 size_t g_replay_index = 0;
@@ -256,9 +265,32 @@ bool SelfTest() {
     }
     Sample scratch;
     const bool rejects = !ParseSample("S 1 2 3", scratch) && !ParseSample("E 1 start", scratch);
-    LOG_INFO(Lib_Pad, "D1 playtrace selftest: {}/10 lines round-tripped, malformed lines {}",
-             matched, rejects ? "rejected" : "ACCEPTED");
-    return matched == made.size() && rejects;
+    InputEvent in_a, in_b, in_c, in_d, parsed;
+    in_a.kind = InputEvent::Kind::Key;
+    in_a.down = true;
+    in_a.key = "Left Shift";
+    in_b.kind = InputEvent::Kind::MouseButton;
+    in_b.button = 3;
+    in_c.kind = InputEvent::Kind::Wheel;
+    in_c.dy = -1.0f;
+    in_d.kind = InputEvent::Kind::Cursor;
+    in_d.x = 640.0f;
+    in_d.y = 360.0f;
+    int input_ok = 0;
+    for (const InputEvent* e : {&in_a, &in_b, &in_c, &in_d}) {
+        const std::string line = fmt::format("E 7 {}", FormatInputEvent(*e));
+        input_ok += ParseInputEvent(line, parsed) && parsed.t == 7 && parsed.kind == e->kind &&
+                    parsed.down == e->down && parsed.key == e->key && parsed.button == e->button &&
+                    parsed.dy == e->dy && parsed.x == e->x && parsed.y == e->y;
+    }
+    const bool input_rejects =
+        !ParseInputEvent("E 7 stop clean", parsed) && !ParseInputEvent("E 7 mbtn down 9", parsed);
+    LOG_INFO(Lib_Pad,
+             "D1 playtrace selftest: {}/10 lines round-tripped, malformed lines {}, {}/4 input "
+             "events round-tripped, other events {}",
+             matched, rejects ? "rejected" : "ACCEPTED", input_ok,
+             input_rejects ? "rejected" : "ACCEPTED");
+    return matched == made.size() && rejects && input_ok == 4 && input_rejects;
 }
 
 void LoadReplay(const char* path) {
@@ -270,11 +302,15 @@ void LoadReplay(const char* path) {
     std::string line;
     while (std::getline(in, line)) {
         Sample s;
-        if (line.rfind("S ", 0) == 0 && ParseSample(line, s)) {
+        InputEvent input;
+        if (line.rfind("E ", 0) == 0 && ParseInputEvent(line, input)) {
+            g_replay_input.push_back(std::move(input));
+        } else if (line.rfind("S ", 0) == 0 && ParseSample(line, s)) {
             g_replay.push_back(s);
         }
     }
-    LOG_INFO(Lib_Pad, "D1 playtrace: replay '{}' has {} samples", path, g_replay.size());
+    LOG_INFO(Lib_Pad, "D1 playtrace: replay '{}' has {} samples and {} input events", path,
+             g_replay.size(), g_replay_input.size());
 }
 
 void StartRecording(const char* path) {
@@ -331,6 +367,33 @@ void Start() {
     }
 }
 
+/// Sends the replay's key, button, wheel and cursor events at their time (own thread; SDL_PushEvent
+/// and the main-thread cursor warp behind the injector are safe from here).
+void ReplayInputLoop() {
+    size_t next = 0;
+    while (!g_stop_replay.load() && g_replay_active.load() && next < g_replay_input.size()) {
+        const std::int64_t elapsed =
+            g_replay_base_ms +
+            std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_replay_start)
+                .count();
+        const InputInjector inject = g_injector.load();
+        while (next < g_replay_input.size() && g_replay_input[next].t <= elapsed) {
+            if (inject != nullptr) {
+                inject(g_replay_input[next]);
+            }
+            ++next;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+}
+
+void StopReplayInput() {
+    g_stop_replay.store(true);
+    if (g_replay_thread.joinable()) {
+        g_replay_thread.join();
+    }
+}
+
 /// Advances the replay to now and fills the frame from the current line; ends it after the last.
 void StepReplay(PadFrame& frame, bool intercepted) {
     const auto now = Clock::now();
@@ -344,6 +407,10 @@ void StepReplay(PadFrame& frame, bool intercepted) {
         NoteMouseMotion(static_cast<float>(g_replay.front().mdx),
                         static_cast<float>(g_replay.front().mdy));
         Event("note", "replay start");
+        if (!g_replay_input.empty()) {
+            g_replay_thread = std::thread(ReplayInputLoop);
+            std::atexit(StopReplayInput);
+        }
     }
     const std::int64_t elapsed =
         g_replay_base_ms +
@@ -420,6 +487,15 @@ void OnPadRead(PadFrame& frame, bool intercepted) {
         Event("gap", std::to_string(now - last));
     }
     g_last_sample_ms.store(now);
+    if (g_cursor_dirty.exchange(false)) {
+        const int x = static_cast<int>(std::lround(g_cursor_x.load()));
+        const int y = static_cast<int>(std::lround(g_cursor_y.load()));
+        if (x != g_cursor_sent_x || y != g_cursor_sent_y) {
+            g_cursor_sent_x = x;
+            g_cursor_sent_y = y;
+            Event("cursor", fmt::format("{} {}", x, y));
+        }
+    }
 
     Sample s;
     s.t = now;
@@ -459,6 +535,45 @@ void OnPadRead(PadFrame& frame, bool intercepted) {
     const std::string line = FormatSample(s);
     std::lock_guard lock{g_mutex};
     AppendLocked(line);
+}
+
+void NoteKey(const char* name, bool down) {
+    if (name == nullptr || *name == '\0') {
+        return;
+    }
+    InputEvent e;
+    e.kind = InputEvent::Kind::Key;
+    e.down = down;
+    e.key = name;
+    Event("key", FormatInputEvent(e).substr(4));
+}
+
+void NoteMouseButton(int button, bool down) {
+    InputEvent e;
+    e.kind = InputEvent::Kind::MouseButton;
+    e.down = down;
+    e.button = button;
+    Event("mbtn", FormatInputEvent(e).substr(5));
+}
+
+void NoteWheel(float dy) {
+    InputEvent e;
+    e.kind = InputEvent::Kind::Wheel;
+    e.dy = dy;
+    Event("wheel", FormatInputEvent(e).substr(6));
+}
+
+void NoteCursor(float x, float y) {
+    if (!g_recording.load(std::memory_order_relaxed)) {
+        return;
+    }
+    g_cursor_x.store(x, std::memory_order_relaxed);
+    g_cursor_y.store(y, std::memory_order_relaxed);
+    g_cursor_dirty.store(true, std::memory_order_relaxed);
+}
+
+void SetInputInjector(InputInjector injector) {
+    g_injector.store(injector);
 }
 
 void NoteFocus(bool focused) {

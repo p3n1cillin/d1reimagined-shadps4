@@ -1074,6 +1074,8 @@ if (ARCHITECTURE STREQUAL "x86_64")
              src/core/d1_controls.cpp
              src/core/d1_controls.h
              src/core/d1_controls_rewrite.h
+             src/core/d1_teleport.cpp
+             src/core/d1_teleport.h
              src/core/d1_video.cpp
              src/core/d1_video.h
              src/core/d1_video_config.h

@@ -27,6 +27,7 @@
 #include "core/d1_controls.h"
 #include "core/d1_frame_rate.h"
 #include "core/d1_native_mouse.h"
+#include "core/d1_teleport.h"
 #include "core/d1_video.h"
 #include "core/d1_video_config.h"
 #include "core/emulator_settings.h"
@@ -911,6 +912,12 @@ void Draw() {
             if (ImGui::BeginTabItem("Overlay")) {
                 ImGui::BeginChild("overlay", ImVec2(0, -footer));
                 DrawOverlayTab();
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            if (D1Teleport::Enabled() && ImGui::BeginTabItem("Testing")) {
+                ImGui::BeginChild("testing", ImVec2(0, -footer));
+                D1Teleport::DrawTab();
                 ImGui::EndChild();
                 ImGui::EndTabItem();
             }

@@ -212,6 +212,15 @@ std::string Perform(float metres) {
 
 } // namespace
 
+void Press() {
+    status = Perform(distance);
+    if (status.rfind("moved", 0) == 0) {
+        LOG_INFO(Lib_VideoOut, "D1 teleport: {}", status.substr(6));
+    } else {
+        LOG_INFO(Lib_VideoOut, "D1 teleport: refused: {}", status);
+    }
+}
+
 bool Enabled() {
     static const bool on = [] {
         const char* v = std::getenv("D1_TELEPORT");
@@ -231,16 +240,10 @@ void DrawTab() {
     ImGui::Spacing();
     ImGui::Indent(190.0f);
     if (ImGui::Button("Teleport forward")) {
-        status = Perform(distance);
-        const bool moved = status.rfind("moved", 0) == 0;
-        if (moved) {
-            LOG_INFO(Lib_VideoOut, "D1 teleport: {}",
-                     status.substr(6)); // "N m, from (...) to (...)"
-        } else {
-            LOG_INFO(Lib_VideoOut, "D1 teleport: refused: {}", status);
-        }
+        Press();
     }
     ImGui::Unindent(190.0f);
+    ImGui::TextDisabled("Hotkey: F7");
     if (!status.empty()) {
         ImGui::Spacing();
         ImGui::PushTextWrapPos(0.0f);

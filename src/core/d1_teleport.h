@@ -7,5 +7,6 @@ namespace Core::D1Teleport {
 
 bool Enabled();
 void DrawTab();
+void Press();
 
 } // namespace Core::D1Teleport

@@ -62,6 +62,14 @@ static void D1NoteResolution(SDL_Window* window, int width, int height) {
     Core::D1PlayTrace::NoteResolution(width, height, mode);
 }
 
+// D1: D1_HIDDEN_START (default on, 0 = upstream) creates the window hidden and shows it once the
+// HLE libraries (Vulkan presenter) are up, so Windows never ghosts it as "Not Responding" while the
+// main thread is not yet pumping events.
+static bool D1HiddenStartEnabled() {
+    const char* v = std::getenv("D1_HIDDEN_START");
+    return v == nullptr || v[0] == 0 || std::strcmp(v, "0") != 0;
+}
+
 // D1: play trace raw input. Live key, button, wheel and motion events are recorded (never text
 // entry), and during a replay they are dropped in favour of the recorded ones, which the replay
 // thread pushes marked with InjectedDeviceId.
@@ -257,6 +265,8 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     // width/height as the windowed size to restore when leaving fullscreen.
     SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_FULLSCREEN_BOOLEAN,
                            EmulatorSettings.IsFullScreen());
+    start_hidden = D1HiddenStartEnabled();
+    SDL_SetBooleanProperty(props, SDL_PROP_WINDOW_CREATE_HIDDEN_BOOLEAN, start_hidden);
     window = SDL_CreateWindowWithProperties(props);
     SDL_DestroyProperties(props);
     if (window == nullptr) {
@@ -611,6 +621,16 @@ void WindowSDL::ReleaseKeyboard() {
             [](void* userdata) { SDL_StopTextInput(static_cast<SDL_Window*>(userdata)); }, window,
             true);
     }
+}
+
+void WindowSDL::ShowIfHidden() {
+    if (!start_hidden) {
+        return;
+    }
+    start_hidden = false;
+    SDL_ShowWindow(window);
+    SDL_SyncWindow(window);
+    OnResize();
 }
 
 void WindowSDL::OnResize() {

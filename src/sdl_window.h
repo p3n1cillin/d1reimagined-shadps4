@@ -76,6 +76,7 @@ public:
 
     void WaitEvent();
     void InitTimers();
+    void ShowIfHidden(); // D1
 
     void RequestKeyboard();
     void ReleaseKeyboard();
@@ -92,6 +93,7 @@ private:
     WindowSystemInfo window_info{};
     SDL_Window* window{};
     bool is_shown{};
+    bool start_hidden{};
     bool is_open{true};
 };
 

@@ -705,6 +705,7 @@ void Emulator::Run(std::filesystem::path file, std::vector<std::string> args,
 
     // Initialize kernel and library facilities.
     Libraries::InitHLELibs(&linker->GetHLESymbols());
+    window->ShowIfHidden(); // D1
 
     std::jthread init_thread{[&, this]() {
         // Load the module with the linker.

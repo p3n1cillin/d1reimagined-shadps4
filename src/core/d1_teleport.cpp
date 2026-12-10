@@ -5,9 +5,11 @@
 // Guardian along its facing by writing the physics body position and the transform together, as the
 // 56578 game does; either alone is reverted within milliseconds.
 
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <fmt/format.h>
 #include <imgui.h>
@@ -24,10 +26,17 @@
 namespace Core::D1Teleport {
 namespace {
 
+// Build 56578 only. Read 10 Dec 2026 from Ghidra decompiles: the debug HUD's player_position
+// (FUN_0052cb30) for the player pool, unit link and transform table; FUN_00334490/00334770
+// (transform job: +0xC0 local, +0xE0 world); FUN_00229de0 (transform handle -> physics entity);
+// FUN_0021f8a0 / 0x223c10 (physics entity body entries, velocity +0x230). Lab-confirmed on
+// 10 Dec: the body position at +0x1C0 plus the transform moves the Guardian, and the move holds;
+// writing only the unit or the transform is undone within milliseconds.
 constexpr u64 PlayerPool = 0x273EA80, ObjectTable = 0x26897F0, TransformBase = 0x2692228,
               TransformStride = 0x2692230, BodyHandles = 0x2647B88;
 
-float distance = 8.0f;
+std::atomic<float> distance{8.0f};
+std::mutex status_mutex;
 std::string status;
 
 bool Accessible(u64 address, size_t size, bool write) {
@@ -58,20 +67,26 @@ bool Accessible(u64 address, size_t size, bool write) {
 
 template <typename T>
 bool Read(u64 address, T& out) {
-    if (!Accessible(address, sizeof(T), false)) {
-        return false;
-    }
-    std::memcpy(&out, reinterpret_cast<const void*>(address), sizeof(T));
-    return true;
+#ifdef _WIN32
+    SIZE_T done = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address), &out,
+                             sizeof(T), &done) &&
+           done == sizeof(T);
+#else
+    return false;
+#endif
 }
 
 template <typename T>
 bool Write(u64 address, const T& value) {
-    if (!Accessible(address, sizeof(T), true)) {
-        return false;
-    }
-    std::memcpy(reinterpret_cast<void*>(address), &value, sizeof(T));
-    return true;
+#ifdef _WIN32
+    SIZE_T done = 0;
+    return WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<LPVOID>(address), &value,
+                              sizeof(T), &done) &&
+           done == sizeof(T);
+#else
+    return false;
+#endif
 }
 
 struct Vec3 {
@@ -169,7 +184,7 @@ std::string Perform(float metres) {
     u64 tbase;
     u32 tstride;
     if (!Read(base + TransformBase, tbase) || !Read(base + TransformStride, tstride) ||
-        tbase == 0) {
+        tbase == 0 || tstride == 0 || tstride > 0x1000) {
         return "transform table unreadable";
     }
     const u64 T = tbase + static_cast<u64>(th & 0x1FFF) * tstride;
@@ -202,10 +217,20 @@ std::string Perform(float metres) {
         !Accessible(RB + 0x1C0, 12, true) || !Accessible(RB + 0x230, 12, true)) {
         return "target not writable";
     }
-    AddVec3(RB + 0x1C0, d);
-    AddVec3(T + 0xC0, d);
-    AddVec3(T + 0xE0, d);
-    Write(RB + 0x230, Vec3{0.0f, 0.0f, 0.0f});
+    if (!AddVec3(RB + 0x1C0, d)) {
+        return "body position write failed";
+    }
+    const char* failed = nullptr;
+    if (!AddVec3(T + 0xC0, d)) {
+        failed = "transform +0xC0";
+    } else if (!AddVec3(T + 0xE0, d)) {
+        failed = "transform +0xE0";
+    } else if (!Write(RB + 0x230, Vec3{0.0f, 0.0f, 0.0f})) {
+        failed = "velocity";
+    }
+    if (failed) {
+        return fmt::format("partial move ({} write failed)", failed);
+    }
     return fmt::format("moved {:.0f} m, from ({:.2f},{:.2f},{:.2f}) to ({:.2f},{:.2f},{:.2f})",
                        metres, from.x, from.y, from.z, from.x + d.x, from.y + d.y, from.z + d.z);
 }
@@ -213,11 +238,17 @@ std::string Perform(float metres) {
 } // namespace
 
 void Press() {
-    status = Perform(distance);
-    if (status.rfind("moved", 0) == 0) {
-        LOG_INFO(Lib_VideoOut, "D1 teleport: {}", status.substr(6));
+    const std::string result = Perform(distance.load());
+    {
+        std::lock_guard lock{status_mutex};
+        status = result;
+    }
+    if (result.rfind("moved", 0) == 0) {
+        LOG_INFO(Lib_VideoOut, "D1 teleport: {}", result.substr(6));
+    } else if (result.rfind("partial move", 0) == 0) {
+        LOG_INFO(Lib_VideoOut, "D1 teleport: {}", result);
     } else {
-        LOG_INFO(Lib_VideoOut, "D1 teleport: refused: {}", status);
+        LOG_INFO(Lib_VideoOut, "D1 teleport: refused: {}", result);
     }
 }
 
@@ -236,7 +267,10 @@ void DrawTab() {
     ImGui::TextUnformatted("Distance");
     ImGui::SameLine(190.0f);
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::SliderFloat("##teleport_distance", &distance, 1.0f, 30.0f, "%.0f m");
+    float shown = distance.load();
+    if (ImGui::SliderFloat("##teleport_distance", &shown, 1.0f, 30.0f, "%.0f m")) {
+        distance.store(shown);
+    }
     ImGui::Spacing();
     ImGui::Indent(190.0f);
     if (ImGui::Button("Teleport forward")) {
@@ -244,10 +278,15 @@ void DrawTab() {
     }
     ImGui::Unindent(190.0f);
     ImGui::TextDisabled("Hotkey: F7");
-    if (!status.empty()) {
+    std::string shown_status;
+    {
+        std::lock_guard lock{status_mutex};
+        shown_status = status;
+    }
+    if (!shown_status.empty()) {
         ImGui::Spacing();
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", status.c_str());
+        ImGui::TextDisabled("%s", shown_status.c_str());
         ImGui::PopTextWrapPos();
     }
 }

@@ -62,6 +62,19 @@
 //                            r10+1 so the loop ends after that pass. Callee-saved registers and
 //                            the stack are untouched; the function returns by its own epilogue.
 //                            Set 0 to keep the crash.
+//   D1_CAST_OUT_GUARD=0      default on for 56578: the physics cast job (0x20F2D0) ends with
+//                            `mov rax,[rbx+8]; test rax,rax; je skip; mov ecx,[rbp-0x24];
+//                            mov [rax],ecx` (0x20F34F..0x20F35B). rbx is the context built by
+//                            0x4D3BC0 (the job's argument block holds it at +0). That is the only
+//                            builder, called once, from the enqueue 0x4D12B0: context =
+//                            element+0x70, result struct = element+0x1C0, and it stores [context+8]
+//                            = result struct + 0x1C = context+0x16C (0x4D3D56, 0x4D3D8E). The job
+//                            id is read only at 0x4D1537 and spawned only at 0x4D159E, so no other
+//                            context exists. Seen twice (#666, #662): rax held two packed floats
+//                            there, so the field was overwritten after the spawn (writer not
+//                            identified). The load and test run first; when rax is neither zero nor
+//                            rbx+0x16C, rax is zeroed and ZF set, so the game's own `je` skips the
+//                            store. Set 0 to keep the crash.
 // Unset D1_HITCH_HALT: no hitch detour; the game halts as on the console.
 
 #include <array>
@@ -152,6 +165,15 @@ constexpr std::array<u8, 6> HandleUnhookNext = {0x44, 0x89, 0xD8,
                                                 0xC1, 0xE8, 0x07}; // mov eax,r11d; shr eax,7
 constexpr u64 HandleUnhookIdOffset = 0x14;
 
+constexpr u64 CastOutSite = 0x20F34F;
+constexpr std::array<u8, 7> CastOutSpan = {0x48, 0x8B, 0x43, 0x08,
+                                           0x48, 0x85, 0xC0}; // mov rax,[rbx+8]; test rax,rax
+constexpr std::array<u8, 6> CastOutNext = {0x74, 0x05,        // je +5 (skips the store)
+                                           0x8B, 0x4D, 0xDC,  // mov ecx,[rbp-0x24]
+                                           0x89};             // mov [rax],ecx
+constexpr u64 CastOutOffset = 0x16C;
+constexpr u64 ZeroFlag = 0x40;
+
 bool g_skip_halt = false;
 alignas(16) std::array<u8, EntrySize> g_quiet_entry{}; // e+1 clear: the report-only branch
 alignas(16) std::array<u8, 32> g_sparrow_sink{};       // D1: safe write target when r13 == 0
@@ -163,6 +185,7 @@ alignas(16) std::array<u8, 0x40> g_stale_node_sink{}; // D1: zeroed node, flag b
 std::atomic<int> g_stale_node_logs{0};
 alignas(16) u32 g_unhook_sink = 0xFFFFFFFF; // D1: the invalid handle the function rejects on entry
 std::atomic<int> g_handle_unhook_logs{0};
+std::atomic<int> g_cast_out_logs{0};
 
 template <typename T>
 T Read(u64 address) {
@@ -208,6 +231,21 @@ void PS4_SYSV_ABI OnHandleSlotNull2(D1DetourRegisters*, u64) {
         LOG_WARNING(Core, "D1 handle-slot guard: null object at eboot+0xd2348; taking the "
                           "no-object path");
     }
+}
+
+void PS4_SYSV_ABI OnCastOut(D1DetourRegisters* regs, u64) {
+    if (regs->rax == 0 || regs->rax == regs->rbx + CastOutOffset) {
+        return;
+    }
+    if (g_cast_out_logs.load(std::memory_order_relaxed) < 5 &&
+        g_cast_out_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+        LOG_WARNING(Core,
+                    "D1 cast-out guard: bad out pointer at eboot+0x20f34f (rax={:#x}, rbx={:#x}); "
+                    "skipping the store",
+                    regs->rax, regs->rbx);
+    }
+    regs->rax = 0;
+    regs->rflags |= ZeroFlag;
 }
 
 #ifdef _WIN32
@@ -480,6 +518,19 @@ void Install() {
         } else {
             LOG_INFO(Core, "D1 handle-slot guard: null objects at eboot+0xd2348 take the "
                            "path at eboot+0xd234d");
+        }
+    }
+    const char* cg = std::getenv("D1_CAST_OUT_GUARD");
+    if (cg == nullptr || std::strcmp(cg, "0") != 0) {
+        const auto* next = reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address +
+                                                       CastOutSite + CastOutSpan.size());
+        if (std::memcmp(next, CastOutNext.data(), CastOutNext.size()) != 0 ||
+            !InstallD1Detour(CastOutSite, CastOutSpan, OnCastOut, true)) {
+            LOG_ERROR(Core, "D1 cast-out guard: 56578 site eboot+0x20f34f was not found; left "
+                            "alone");
+        } else {
+            LOG_INFO(Core, "D1 cast-out guard: out pointers other than context+0x16c at "
+                           "eboot+0x20f34f skip the store");
         }
     }
 }

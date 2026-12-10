@@ -15,7 +15,9 @@ knob is set; with neither set the cost is one cached check per pad read.
 
 Header lines (`# d1-playtrace 1`, `# start_utc`, `# build`, `# emulator`, `# rate_hz`) and the column
 line `H t frame ft btn lx ly rx ry l2 r2 act mdx mdy x y z yaw`, then one record per line, fields
-separated by single spaces.
+separated by single spaces. `# build` names the one game build the recorder supports (positions are
+read only on it), not a value read from the running game; `# emulator` is the fork commit, or
+`unknown` when the build has no git revision.
 
 `S` (sample), at `rate_hz`, taken on the guest's `scePadRead` path for pad 0:
 

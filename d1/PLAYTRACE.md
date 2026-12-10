@@ -40,6 +40,7 @@ separated by single spaces.
 `state <name>` (the game's `Entering state 'name'` debug line, tapped where the guest's stdout/stderr reaches the log),
 `shader <ms> <hash hex>` (a pipeline compile over 50 ms), `crash <code hex> <module+offset>` and
 `stop crash` (from the crash path), `res <w>x<h> <windowed|borderless|fullscreen>` (at start and on change),
+`key down|up <SDL key name>` (every physical key press and release the game window gets, e.g. `W`, `Left Shift`; auto-repeat is not recorded, and nothing is recorded while a text field has input focus), `mbtn down|up <1-5>` (1 left, 2 middle, 3 right, 4 and 5 side), `wheel <dy>`, `cursor <x> <y>` (window pixels; only while the cursor is visible, not in relative mouse mode; at most once per sample interval and only when it moved),
 `note <text>`. Readers must ignore unknown `#` lines and unknown `E` kinds.
 
 The trace has no screen capture, audio, text entry, account id, key or name. It is flushed by a writer
@@ -52,3 +53,15 @@ thread at least every 2 s; the guest only formats a line into a buffer.
 buttons are ignored until the trace ends (then live input returns). A live trace gets
 `E <t> note replay start` and `note replay end`. Mouse look only turns while the game window has
 focus and no menu cursor is up, as with live input.
+
+### Raw keyboard and mouse replay
+
+The `key`, `mbtn`, `wheel` and `cursor` events are re-injected at their `t` by a replay thread, as SDL
+events pushed to the window's own queue (`SDL_PushEvent` is thread-safe) with the device id
+`0xD1D1D1D1`, so the window can tell them from live ones. The cursor is moved with
+`SDL_WarpMouseInWindow` on the main thread, so the D1 menu cursor (which reads the host pointer)
+follows it. While a replay runs, live key, text, button, wheel and motion events are dropped, from
+process start until the trace ends. Key events carry no modifier state; the D1 layers read
+physical keys and buttons through the pad (`btn`) and `act`, which the replay feeds directly, so the
+SDL events matter for menus, ImGui and the emulator's own hotkeys. Text-entry events are never
+recorded.

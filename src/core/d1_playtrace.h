@@ -15,6 +15,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace Core::D1PlayTrace {
@@ -134,6 +135,92 @@ inline bool ParseSample(std::string_view line, Sample& out) {
     return true;
 }
 
+/// The raw keyboard and mouse events of the `E` lines (`key`, `mbtn`, `wheel`, `cursor`).
+struct InputEvent {
+    enum class Kind { Key, MouseButton, Wheel, Cursor };
+    std::int64_t t{};
+    Kind kind{Kind::Key};
+    bool down{};
+    std::string key; // the SDL key name
+    int button{};    // 1 left, 2 middle, 3 right, 4 and 5 the side buttons
+    float dy{};
+    float x{}, y{};
+};
+
+/// The `text` part of an `E` line for an event (after `E <t> `), with no LF.
+inline std::string FormatInputEvent(const InputEvent& e) {
+    char buf[96];
+    switch (e.kind) {
+    case InputEvent::Kind::Key:
+        return std::string("key ") + (e.down ? "down " : "up ") + e.key;
+    case InputEvent::Kind::MouseButton:
+        std::snprintf(buf, sizeof(buf), "mbtn %s %d", e.down ? "down" : "up", e.button);
+        return buf;
+    case InputEvent::Kind::Wheel:
+        std::snprintf(buf, sizeof(buf), "wheel %g", static_cast<double>(e.dy));
+        return buf;
+    case InputEvent::Kind::Cursor:
+        std::snprintf(buf, sizeof(buf), "cursor %g %g", static_cast<double>(e.x),
+                      static_cast<double>(e.y));
+        return buf;
+    }
+    return {};
+}
+
+/// Parses an `E` line (with or without its LF) that is one of the four input kinds. False for any
+/// other line, including other `E` kinds.
+inline bool ParseInputEvent(std::string_view line, InputEvent& out) {
+    while (!line.empty() && (line.back() == '\n' || line.back() == '\r')) {
+        line.remove_suffix(1);
+    }
+    const auto next = [&line]() {
+        const size_t end = std::min(line.find(' '), line.size());
+        const std::string_view token = line.substr(0, end);
+        line.remove_prefix(std::min(end + 1, line.size()));
+        return token;
+    };
+    InputEvent e;
+    if (next() != "E" || !Detail::ParseInt(next(), e.t)) {
+        return false;
+    }
+    const std::string_view kind = next();
+    std::optional<float> a, b;
+    if (kind == "key") {
+        const std::string_view dir = next();
+        if ((dir != "down" && dir != "up") || line.empty()) {
+            return false;
+        }
+        e.kind = InputEvent::Kind::Key;
+        e.down = dir == "down";
+        e.key = std::string(line);
+    } else if (kind == "mbtn") {
+        const std::string_view dir = next();
+        if ((dir != "down" && dir != "up") || !Detail::ParseInt(next(), e.button) || e.button < 1 ||
+            e.button > 5) {
+            return false;
+        }
+        e.kind = InputEvent::Kind::MouseButton;
+        e.down = dir == "down";
+    } else if (kind == "wheel") {
+        if (!Detail::ParseOptional(next(), a) || !a) {
+            return false;
+        }
+        e.kind = InputEvent::Kind::Wheel;
+        e.dy = *a;
+    } else if (kind == "cursor") {
+        if (!Detail::ParseOptional(next(), a) || !Detail::ParseOptional(next(), b) || !a || !b) {
+            return false;
+        }
+        e.kind = InputEvent::Kind::Cursor;
+        e.x = *a;
+        e.y = *b;
+    } else {
+        return false;
+    }
+    out = std::move(e);
+    return true;
+}
+
 /// What the game's scePadRead returns for pad 0 (the latest entry).
 struct PadFrame {
     std::uint32_t buttons;
@@ -162,6 +249,21 @@ void NoteMouseMotion(float dx, float dy);
 void NoteFocus(bool focused);
 void NoteMouseLock(bool locked);
 void NoteTeleport(float x, float y, float z);
+
+/// The `which` device id the replay gives the SDL events it injects, so the window can tell them
+/// from live ones.
+inline constexpr std::uint32_t InjectedDeviceId = 0xD1D1D1D1u;
+
+/// Raw host input that reached the game window (from the window's event loop); `E key`, `mbtn`,
+/// `wheel` and `cursor`. Text-entry events are never passed in.
+void NoteKey(const char* name, bool down);
+void NoteMouseButton(int button, bool down);
+void NoteWheel(float dy);
+void NoteCursor(float x, float y);
+
+/// Where a replay sends its key, button, wheel and cursor events (called from the replay thread).
+using InputInjector = void (*)(const InputEvent&);
+void SetInputInjector(InputInjector injector);
 
 /// One presented frame (from D1FrameRate::NoteFlip); tracks the longest interval for `ft`.
 void NoteFlip();

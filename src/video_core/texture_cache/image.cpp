@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <memory>
+#include <mutex>
+#include <set>
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
@@ -161,16 +163,69 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
     }
 
     constexpr auto tiling = vk::ImageTiling::eOptimal;
-    const auto supported_format = instance.GetSupportedFormat(info.pixel_format, format_features);
-    const vk::PhysicalDeviceImageFormatInfo2 format_info{
+    auto supported_format = instance.GetSupportedFormat(info.pixel_format, format_features);
+    vk::PhysicalDeviceImageFormatInfo2 format_info{
         .format = supported_format,
         .type = ConvertImageType(info.type),
         .tiling = tiling,
         .usage = usage_flags,
         .flags = flags,
     };
-    const auto image_format_properties =
+    auto image_format_properties =
         instance.GetPhysicalDevice().getImageFormatProperties2(format_info);
+    if (image_format_properties.result == vk::Result::eErrorFormatNotSupported) {
+        // D1: some drivers (AMD) reject storage usage on block-compressed formats even with
+        // ExtendedUsage. Retry with progressively fewer features and use the first that works.
+        struct Attempt {
+            vk::ImageUsageFlags drop_usage;
+            vk::ImageCreateFlags drop_flags;
+            const char* dropped;
+        };
+        constexpr Attempt attempts[] = {
+            {vk::ImageUsageFlagBits::eStorage, {}, "storage usage"},
+            {vk::ImageUsageFlagBits::eStorage, vk::ImageCreateFlagBits::eExtendedUsage,
+             "storage usage and extended usage"},
+            {vk::ImageUsageFlagBits::eStorage,
+             vk::ImageCreateFlagBits::eExtendedUsage |
+                 vk::ImageCreateFlagBits::eBlockTexelViewCompatible,
+             "storage usage, extended usage and block texel view"},
+        };
+        for (const auto& attempt : attempts) {
+            const auto try_usage = usage_flags & ~attempt.drop_usage;
+            const auto try_flags = flags & ~attempt.drop_flags;
+            const auto try_features = FormatFeatureFlags(try_usage);
+            const auto try_format = instance.GetSupportedFormat(info.pixel_format, try_features);
+            const vk::PhysicalDeviceImageFormatInfo2 try_info{
+                .format = try_format,
+                .type = format_info.type,
+                .tiling = tiling,
+                .usage = try_usage,
+                .flags = try_flags,
+            };
+            const auto try_properties =
+                instance.GetPhysicalDevice().getImageFormatProperties2(try_info);
+            if (try_properties.result != vk::Result::eSuccess) {
+                continue;
+            }
+            static std::mutex fallback_mutex;
+            static std::set<std::pair<vk::Format, vk::ImageType>> fallback_logged;
+            {
+                std::scoped_lock lock{fallback_mutex};
+                if (fallback_logged.emplace(try_format, try_info.type).second) {
+                    LOG_INFO(
+                        Render_Vulkan, "D1 image: {} {} not supported with {}; created without it",
+                        vk::to_string(try_format), vk::to_string(try_info.type), attempt.dropped);
+                }
+            }
+            usage_flags = try_usage;
+            flags = try_flags;
+            format_features = try_features;
+            supported_format = try_format;
+            format_info = try_info;
+            image_format_properties = try_properties;
+            break;
+        }
+    }
     if (image_format_properties.result == vk::Result::eErrorFormatNotSupported) {
         LOG_ERROR(Render_Vulkan, "image format {} type {} is not supported (flags {}, usage {})",
                   vk::to_string(supported_format), vk::to_string(format_info.type),

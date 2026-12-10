@@ -16,6 +16,7 @@
 #include "common/logging/formatter.h"
 #include "common/scope_exit.h"
 #include "core/d1_native_mouse.h"
+#include "core/d1_playtrace.h"
 #include "core/d1_qol.h"
 #include "core/d1_video.h"
 #include "core/debug_state.h"
@@ -46,6 +47,15 @@ CMRC_DECLARE(res);
 namespace Frontend {
 
 using namespace Libraries::Pad;
+
+// D1: the render size and window mode for the play trace (E res).
+static void D1NoteResolution(SDL_Window* window, int width, int height) {
+    const char* mode = "windowed";
+    if ((SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) != 0) {
+        mode = SDL_GetWindowFullscreenMode(window) != nullptr ? "fullscreen" : "borderless";
+    }
+    Core::D1PlayTrace::NoteResolution(width, height, mode);
+}
 
 static OrbisPadButtonDataOffset SDLGamepadToOrbisButton(u8 button) {
     using OPBDO = OrbisPadButtonDataOffset;
@@ -160,6 +170,7 @@ WindowSDL::WindowSDL(s32 width_, s32 height_, Input::GameControllers* controller
     // The window geometry is only final once the fullscreen transition has settled; refresh
     // the cached size so the first swapchain and the splashscreen use the real drawable size.
     SDL_GetWindowSizeInPixels(window, &width, &height);
+    D1NoteResolution(window, width, height);
 
     SDL_InitSubSystem(SDL_INIT_GAMEPAD);
 
@@ -251,6 +262,7 @@ void WindowSDL::WaitEvent() {
     }
     if (event.type == SDL_EVENT_WINDOW_FOCUS_GAINED || event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         Core::D1Qol::SetFocus(event.type == SDL_EVENT_WINDOW_FOCUS_GAINED); // D1
+        Core::D1PlayTrace::NoteFocus(event.type == SDL_EVENT_WINDOW_FOCUS_GAINED);
     }
     const bool d1_video = Core::D1Video::IsEnabled();
     if (d1_video) {
@@ -431,6 +443,7 @@ void WindowSDL::ReleaseKeyboard() {
 
 void WindowSDL::OnResize() {
     SDL_GetWindowSizeInPixels(window, &width, &height);
+    D1NoteResolution(window, width, height);
     ImGui::Core::OnResize();
 }
 

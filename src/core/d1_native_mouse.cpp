@@ -73,6 +73,7 @@
 #include "core/cpu_patches.h"
 #include "core/d1_mouse_look.h"
 #include "core/d1_native_mouse.h"
+#include "core/d1_playtrace.h"
 #include "core/d1_video.h"
 #include "input/d1_pc_layout.h"
 
@@ -193,6 +194,7 @@ bool SetRelativeMode(bool on) {
         return false;
     }
     SDL_RunOnMainThread(ApplyRelativeMode, nullptr, false);
+    D1PlayTrace::NoteMouseLock(on);
     return true;
 }
 
@@ -453,6 +455,27 @@ Key Either(Key a, Key b) {
     return {std::max(a.held_ms, b.held_ms), std::max(a.frames, b.frames)};
 }
 
+/// D1: the keys a replayed `act` mask holds, with held time and frame counts like a live press.
+std::array<Key, 21> ReplayKeys(u32 act) {
+    static std::array<u64, 21> down_since{};
+    static std::array<u8, 21> frames{};
+    std::array<Key, 21> out{};
+    const u64 now = GetTickCount64();
+    for (size_t i = 0; i < out.size(); ++i) {
+        if ((act & (1u << i)) == 0) {
+            down_since[i] = 0;
+            frames[i] = 0;
+            continue;
+        }
+        if (down_since[i] == 0) {
+            down_since[i] = now;
+        }
+        frames[i] = static_cast<u8>(std::min(255, frames[i] + 1));
+        out[i] = {static_cast<u16>(std::min<u64>(0xFFFF, now - down_since[i])), frames[i]};
+    }
+    return out;
+}
+
 /// 01.29's ActionMerge: merge the mouse buttons into the selected pad's controls, keeping the pad.
 void PS4_SYSV_ABI MergeButtons(D1DetourRegisters*, u64) {
     static std::array<Key, 21> previous{};
@@ -467,6 +490,7 @@ void PS4_SYSV_ABI MergeButtons(D1DetourRegisters*, u64) {
     const bool menu = CursorActive();
     const auto buttons = SampleButtons();
     std::array<Key, 21> mouse{};
+    const bool replay = D1PlayTrace::ReplayActive();
     mouse[menu ? 10 : 1] = buttons[0]; // LMB: confirm / fire
     mouse[menu ? 11 : 0] = buttons[1]; // RMB: back / aim
     if (!menu) {
@@ -477,6 +501,17 @@ void PS4_SYSV_ABI MergeButtons(D1DetourRegisters*, u64) {
     if (g_menu_esc) {
         const unsigned esc = menu ? 11u : 6u; // Esc: circle (back) in menus, else Options
         mouse[esc] = Either(mouse[esc], SampleEscape());
+    }
+    if (D1PlayTrace::Enabled()) {
+        // D1: the play trace's `act` is the held mask of this merge's mouse and Esc keys.
+        if (replay) {
+            mouse = ReplayKeys(D1PlayTrace::ReplayAct());
+        }
+        u32 act = 0;
+        for (size_t i = 0; i < mouse.size(); ++i) {
+            act |= mouse[i].frames != 0 ? 1u << i : 0u;
+        }
+        D1PlayTrace::NoteAct(act);
     }
     static constexpr std::array<unsigned, 7> merged_controls{0, 1, 9, 10, 11, 12, 6};
     for (const unsigned i : std::span(merged_controls).first(g_menu_esc ? 7 : 6)) {
@@ -599,9 +634,19 @@ void LoadKeyMap() {
 
 void OnHostMouseMotion(float xrel, float yrel) {
 #ifdef _WIN32
+    if (D1PlayTrace::ReplayActive()) {
+        return; // D1: a replay stands in for the live mouse
+    }
     if (g_relative.load(std::memory_order_relaxed) == 1) {
         g_motion.Add(xrel, yrel); // raw counts: SDL's relative mode
+        D1PlayTrace::NoteMouseMotion(xrel, yrel);
     }
+#endif
+}
+
+void AddReplayMotion(float dx, float dy) {
+#ifdef _WIN32
+    g_motion.Add(dx, dy);
 #endif
 }
 

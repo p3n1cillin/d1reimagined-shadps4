@@ -38,6 +38,7 @@
 #include "core/d1_frame_time.h"
 #include "core/d1_jump_timing.h"
 #include "core/d1_native_video.h"
+#include "core/d1_playtrace.h"
 #include "core/d1_video.h"
 #include "core/d1_weapon_timing.h"
 #include "core/memory/kernel.h"
@@ -854,6 +855,13 @@ u32 AppliedRate() {
 
 void NoteFlip() {
     g_flips.fetch_add(1, std::memory_order_relaxed);
+    if (D1PlayTrace::Enabled()) {
+        D1PlayTrace::NoteFlip();
+    }
+}
+
+u64 FlipCount() {
+    return g_flips.load(std::memory_order_relaxed);
 }
 
 u32 VblankOverride() {

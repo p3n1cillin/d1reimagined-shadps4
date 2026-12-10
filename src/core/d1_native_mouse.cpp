@@ -7,8 +7,8 @@
 // cursor exists, with the UI root in r15 and the cursor position as floats at +0x350/+0x354.
 //   D1_MOUSE_PROBE=1   log the UI root and cursor position at the first hits; change nothing.
 //   D1_MOUSE_CURSOR=1  move the cursor by the host mouse's movement since the last frame, while the
-//                      game window has focus (Windows; D1_MOUSE_SENS scales it, default 1: the
-//                      engine adds mouse counts to the cursor unscaled).
+//                      game window has focus (Windows, Linux, macOS; D1_MOUSE_SENS scales it,
+//                      default 1: the engine adds mouse counts to the cursor unscaled).
 //   D1_MOUSE_LOOK=1    also mouse look in gameplay (implies the cursor): at the look site 0x91C7DC
 //                      (01.29 0x91AB3C, span `mov [rbp-0x320],rbx`), when r13 is player 0's input
 //                      record (base+0x273EFE0), the mouse movement is added to the record's look
@@ -64,9 +64,13 @@
 #include <windows.h>
 #endif
 
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_init.h>
 #include <SDL3/SDL_keyboard.h>
 #include <SDL3/SDL_mouse.h>
+#include <SDL3/SDL_scancode.h>
+#include <SDL3/SDL_timer.h>
+#include <SDL3/SDL_video.h>
 
 #include "common/logging/log.h"
 #include "common/memory_patcher.h"
@@ -112,17 +116,68 @@ void PS4_SYSV_ABI ProbeCursor(D1DetourRegisters* regs, u64 site) {
              site, n + 1, regs->r15, xy[0], xy[1]);
 }
 
-#ifdef _WIN32
+// D1: Windows reads the host mouse and keyboard directly (GetCursorPos, GetAsyncKeyState).
+// Elsewhere (Linux X11/Wayland, macOS) the main thread's event loop feeds the state below through
+// OnHostEvent, since SDL's own state getters belong to the event thread and Wayland does not allow
+// warping the pointer: look and the re-centring menu cursor use SDL's relative mouse mode.
 constexpr u64 LookSite = 0x91C7DC;
 constexpr std::array<u8, 7> LookSpan = {0x48, 0x89, 0x9D, 0xE0, 0xFC, 0xFF, 0xFF};
 constexpr u64 PlayerZeroInputRecord = 0x273EFE0; // per-player array 0x273ED40 + 0x2A0
 constexpr u64 DeltaTimeRbpOffset = 0x2DC;
 constexpr u64 LookYawRate = 0x2CC;
 constexpr u64 LookPitchRate = 0x2D4;
+#ifdef _WIN32
 constexpr float MaxCountsPerFrame = 400.0f; // the re-centring route only
+#endif
 std::atomic<u64> g_cursor_tick{0};
 MotionAccumulator g_motion;
 std::atomic<int> g_relative{-1}; // the relative mode last asked for: -1 never, 0 off, 1 on
+
+#ifdef _WIN32
+u64 NowMs() {
+    return GetTickCount64();
+}
+
+bool HostButtonDown(size_t i) {
+    static constexpr std::array<int, 5> vk{VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1,
+                                           VK_XBUTTON2};
+    return (GetAsyncKeyState(vk[i]) & 0x8000) != 0;
+}
+
+bool HostKeyDown(u16 vk) {
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+#else
+u64 NowMs() {
+    return SDL_GetTicks();
+}
+// Host state fed by OnHostEvent on the main thread, read by the game thread.
+std::atomic<bool> g_focus{false};
+std::atomic<u32> g_buttons{0}; // bit i: LMB, RMB, MMB, X1, X2 (our order)
+std::array<std::atomic<u8>, SDL_SCANCODE_COUNT> g_keys{}; // 1 while the scancode is down
+std::atomic<float> g_ptr_x{0.0f};                         // window coordinates of the pointer
+std::atomic<float> g_ptr_y{0.0f};
+std::atomic<float> g_win_w{0.0f};
+std::atomic<float> g_win_h{0.0f};
+std::atomic<bool> g_ptr_moved{false};
+MotionAccumulator g_cursor_motion; // pointer travel while not in relative mode (the menu cursor)
+
+bool HostButtonDown(size_t i) {
+    return (g_buttons.load(std::memory_order_relaxed) >> i & 1u) != 0;
+}
+
+bool HostKeyDown(u16 scancode) {
+    if (scancode >= g_keys.size()) {
+        return false;
+    }
+    if (g_keys[scancode].load(std::memory_order_relaxed) != 0) {
+        return true;
+    }
+    // The numpad's Enter presses Enter, as the Windows virtual key does.
+    return scancode == SDL_SCANCODE_RETURN &&
+           g_keys[SDL_SCANCODE_KP_ENTER].load(std::memory_order_relaxed) != 0;
+}
+#endif
 
 constexpr u64 ActionsSite = 0x9284EF;
 constexpr std::array<u8, 5> ActionsSpan = {0xE8, 0x4C, 0x4C, 0x78, 0xFF}; // call 0xAD140
@@ -140,7 +195,115 @@ constexpr u64 MouseState =
     0x1AD4860; // 24-byte mouse block, then 104 x {u16 held_ms, u8 frames, u8 flags}
 constexpr u64 MouseEnableByte = 0x1AD40D3;
 // The engine's key order (Xbox 56578's table; 01.29's queries agree: WASD = 0x20/0x2D/0x2E/0x2F,
-// arrows 0x4D..0x50, space 0x48), as Windows virtual keys.
+// arrows 0x4D..0x50, space 0x48), as Windows virtual keys (SDL scancodes elsewhere).
+#ifndef _WIN32
+#define K(name) static_cast<u16>(SDL_SCANCODE_##name)
+constexpr std::array<u16, 104> EngineKeys = {K(ESCAPE),
+                                             K(F1),
+                                             K(F2),
+                                             K(F3),
+                                             K(F4),
+                                             K(F5),
+                                             K(F6),
+                                             K(F7),
+                                             K(F8),
+                                             K(F9),
+                                             K(F10),
+                                             K(F11),
+                                             K(F12),
+                                             K(F13),
+                                             K(SCROLLLOCK),
+                                             K(F15),
+                                             K(GRAVE),
+                                             K(1),
+                                             K(2),
+                                             K(3),
+                                             K(4),
+                                             K(5),
+                                             K(6),
+                                             K(7),
+                                             K(8),
+                                             K(9),
+                                             K(0),
+                                             K(MINUS),
+                                             K(EQUALS),
+                                             K(BACKSPACE),
+                                             K(TAB),
+                                             K(Q),
+                                             K(W),
+                                             K(E),
+                                             K(R),
+                                             K(T),
+                                             K(Y),
+                                             K(U),
+                                             K(I),
+                                             K(O),
+                                             K(P),
+                                             K(LEFTBRACKET),
+                                             K(RIGHTBRACKET),
+                                             K(BACKSLASH),
+                                             K(CAPSLOCK),
+                                             K(A),
+                                             K(S),
+                                             K(D),
+                                             K(F),
+                                             K(G),
+                                             K(H),
+                                             K(J),
+                                             K(K),
+                                             K(L),
+                                             K(SEMICOLON),
+                                             K(APOSTROPHE),
+                                             K(RETURN),
+                                             K(LSHIFT),
+                                             K(Z),
+                                             K(X),
+                                             K(C),
+                                             K(V),
+                                             K(B),
+                                             K(N),
+                                             K(M),
+                                             K(COMMA),
+                                             K(PERIOD),
+                                             K(SLASH),
+                                             K(RSHIFT),
+                                             K(LCTRL),
+                                             K(LGUI),
+                                             K(LALT),
+                                             K(SPACE),
+                                             K(RALT),
+                                             K(RGUI),
+                                             K(APPLICATION),
+                                             K(RCTRL),
+                                             K(UP),
+                                             K(DOWN),
+                                             K(LEFT),
+                                             K(RIGHT),
+                                             K(INSERT),
+                                             K(HOME),
+                                             K(PAGEUP),
+                                             K(DELETE),
+                                             K(END),
+                                             K(PAGEDOWN),
+                                             K(NUMLOCKCLEAR),
+                                             K(KP_DIVIDE),
+                                             K(KP_MULTIPLY),
+                                             K(KP_0),
+                                             K(KP_1),
+                                             K(KP_2),
+                                             K(KP_3),
+                                             K(KP_4),
+                                             K(KP_5),
+                                             K(KP_6),
+                                             K(KP_7),
+                                             K(KP_8),
+                                             K(KP_9),
+                                             K(KP_MINUS),
+                                             K(KP_PLUS),
+                                             K(RETURN),
+                                             K(KP_PERIOD)};
+#undef K
+#else
 constexpr std::array<u16, 104> EngineKeys = {
     VK_ESCAPE,   VK_F1,      VK_F2,        VK_F3,         VK_F4,      VK_F5,       VK_F6,
     VK_F7,       VK_F8,      VK_F9,        VK_F10,        VK_F11,     VK_F12,      VK_F13,
@@ -157,6 +320,7 @@ constexpr std::array<u16, 104> EngineKeys = {
     VK_DELETE,   VK_END,     VK_NEXT,      VK_NUMLOCK,    VK_DIVIDE,  VK_MULTIPLY, VK_NUMPAD0,
     VK_NUMPAD1,  VK_NUMPAD2, VK_NUMPAD3,   VK_NUMPAD4,    VK_NUMPAD5, VK_NUMPAD6,  VK_NUMPAD7,
     VK_NUMPAD8,  VK_NUMPAD9, VK_SUBTRACT,  VK_ADD,        VK_RETURN,  VK_DECIMAL};
+#endif
 constexpr std::array<const char*, 104> EngineKeyNames = {
     "Esc",  "F1",    "F2",     "F3",       "F4",   "F5",   "F6",    "F7",   "F8",   "F9",   "F10",
     "F11",  "F12",   "F13",    "ScrLk",    "F15",  "`",    "1",     "2",    "3",    "4",    "5",
@@ -171,9 +335,13 @@ constexpr std::array<const char*, 104> EngineKeyNames = {
 // The host keys that press each engine key: itself, unless D1_KBM_MAP moves it.
 std::array<std::vector<u16>, 104> g_key_sources;
 bool GameHasFocus() {
+#ifdef _WIN32
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     return pid == GetCurrentProcessId() && !D1Video::IsOpen(); // D1: overlay owns input
+#else
+    return g_focus.load(std::memory_order_relaxed) && !D1Video::IsOpen();
+#endif
 }
 
 void SDLCALL ApplyRelativeMode(void*) {
@@ -228,6 +396,8 @@ bool MoveCursorAbsolute(D1DetourRegisters* regs) {
     if (!GameHasFocus()) {
         return true;
     }
+    float px, py, cw, ch; // the pointer and the client area, in window coordinates
+#ifdef _WIN32
     static POINT last_abs{-1, -1};
     HWND window = GetForegroundWindow();
     RECT rect{};
@@ -242,8 +412,20 @@ bool MoveCursorAbsolute(D1DetourRegisters* regs) {
     if (!ScreenToClient(window, &p)) {
         return true;
     }
-    const float cw = static_cast<float>(rect.right - rect.left);
-    const float ch = static_cast<float>(rect.bottom - rect.top);
+    px = static_cast<float>(p.x);
+    py = static_cast<float>(p.y);
+    cw = static_cast<float>(rect.right - rect.left);
+    ch = static_cast<float>(rect.bottom - rect.top);
+#else
+    g_cursor_motion.Clear();
+    if (!g_ptr_moved.exchange(false)) {
+        return true; // an idle pointer leaves the stick's cursor alone
+    }
+    px = g_ptr_x.load();
+    py = g_ptr_y.load();
+    cw = g_win_w.load();
+    ch = g_win_h.load();
+#endif
     if (cw <= 0.0f || ch <= 0.0f) {
         return true;
     }
@@ -254,8 +436,8 @@ bool MoveCursorAbsolute(D1DetourRegisters* regs) {
         ih = ch;
         iw = ch * aspect;
     }
-    const float nx = (static_cast<float>(p.x) - (cw - iw) * 0.5f) / iw;
-    const float ny = (static_cast<float>(p.y) - (ch - ih) * 0.5f) / ih;
+    const float nx = (px - (cw - iw) * 0.5f) / iw;
+    const float ny = (py - (ch - ih) * 0.5f) / ih;
     if (nx < 0.0f || nx > 1.0f || ny < 0.0f || ny > 1.0f) {
         return true; // outside the picture
     }
@@ -266,10 +448,34 @@ bool MoveCursorAbsolute(D1DetourRegisters* regs) {
 }
 
 void PS4_SYSV_ABI MoveCursor(D1DetourRegisters* regs, u64) {
-    g_cursor_tick.store(GetTickCount64(), std::memory_order_release);
+    [[maybe_unused]] const u64 previous_tick =
+        g_cursor_tick.exchange(NowMs(), std::memory_order_acq_rel);
     if (MoveCursorAbsolute(regs)) {
         return;
     }
+#ifndef _WIN32
+    // The menu cursor moves by the pointer's travel. With D1_MOUSE_CURSOR_RECENTRE the window is in
+    // relative mode, so the pointer has no edge to stop at (the Windows route warps it back to the
+    // centre instead; Wayland does not allow that).
+    const bool focus = GameHasFocus();
+    if (g_raw) {
+        SetRelativeMode(g_recentre && focus);
+    }
+    if (previous_tick == 0 || NowMs() - previous_tick >= 100 || !focus) {
+        g_motion.Clear(); // the first update of a menu, or another window: no stale travel
+        g_cursor_motion.Clear();
+        return;
+    }
+    const auto [dx, dy] =
+        g_relative.load() == 1 ? g_motion.Take() : g_cursor_motion.Take(); // as events arrived
+    if (dx != 0.0f || dy != 0.0f) {
+        float xy[2];
+        std::memcpy(xy, reinterpret_cast<const void*>(regs->r15 + 0x350), sizeof(xy));
+        xy[0] += dx * g_sensitivity;
+        xy[1] += dy * g_sensitivity;
+        std::memcpy(reinterpret_cast<void*>(regs->r15 + 0x350), xy, sizeof(xy));
+    }
+#else
     static POINT last{};
     static bool have_last = false;
     if (g_raw && SetRelativeMode(false)) {
@@ -309,10 +515,11 @@ void PS4_SYSV_ABI MoveCursor(D1DetourRegisters* regs, u64) {
             }
         }
     }
+#endif
 }
 bool CursorActive() {
     const u64 tick = g_cursor_tick.load(std::memory_order_acquire);
-    return tick != 0 && GetTickCount64() - tick < 100;
+    return tick != 0 && NowMs() - tick < 100;
 }
 
 float LoadFloat(u64 address) {
@@ -325,6 +532,7 @@ void StoreFloat(u64 address, float v) {
     std::memcpy(reinterpret_cast<void*>(address), &v, sizeof(v));
 }
 
+#ifdef _WIN32
 void PS4_SYSV_ABI MouseLook(D1DetourRegisters* regs, u64) {
     static bool have_centre = false;
     if (regs->r13 != MemoryPatcher::g_eboot_address + PlayerZeroInputRecord) {
@@ -367,6 +575,7 @@ void PS4_SYSV_ABI MouseLook(D1DetourRegisters* regs, u64) {
         StoreFloat(regs->r13 + LookPitchRate, pitch);
     }
 }
+#endif
 
 /// Mouse look from raw input: the counts since the last gameplay frame, in relative mode.
 void PS4_SYSV_ABI MouseLookRaw(D1DetourRegisters* regs, u64) {
@@ -374,8 +583,19 @@ void PS4_SYSV_ABI MouseLookRaw(D1DetourRegisters* regs, u64) {
         return;
     }
     const bool play = !CursorActive() && GameHasFocus();
+#ifdef _WIN32
     SetRelativeMode(play);
+#else
+    // A re-centring menu cursor keeps relative mode on, so the two do not flip it every frame.
+    const bool menu_relative = g_recentre && !g_absolute && CursorActive() && GameHasFocus();
+    SetRelativeMode(play || menu_relative);
+#endif
     if (!play) {
+#ifndef _WIN32
+        if (menu_relative) {
+            return; // the menu cursor takes these counts
+        }
+#endif
         g_motion.Clear(); // a menu or another window: no turn saved up for later
         return;
     }
@@ -402,13 +622,11 @@ void PS4_SYSV_ABI MouseLookRaw(D1DetourRegisters* regs, u64) {
 std::array<Key, 5> SampleButtons() {
     static std::array<u64, 5> down_since{};
     static std::array<u8, 5> frames{};
-    static constexpr std::array<int, 5> vk{VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1,
-                                           VK_XBUTTON2};
     std::array<Key, 5> out{};
     const bool focus = GameHasFocus();
-    const u64 now = GetTickCount64();
-    for (size_t i = 0; i < vk.size(); ++i) {
-        const bool down = focus && (GetAsyncKeyState(vk[i]) & 0x8000) != 0;
+    const u64 now = NowMs();
+    for (size_t i = 0; i < out.size(); ++i) {
+        const bool down = focus && HostButtonDown(i);
         if (!down) {
             down_since[i] = 0;
             frames[i] = 0;
@@ -430,7 +648,11 @@ Key SampleEscape() {
     static u8 frames = 0;
     static bool blocked = false;
     const bool focus = GameHasFocus();
-    const bool down = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+#ifdef _WIN32
+    const bool down = HostKeyDown(VK_ESCAPE);
+#else
+    const bool down = HostKeyDown(SDL_SCANCODE_ESCAPE);
+#endif
     if (!down) {
         blocked = false;
     } else if (!focus) {
@@ -441,7 +663,7 @@ Key SampleEscape() {
         frames = 0;
         return {};
     }
-    const u64 now = GetTickCount64();
+    const u64 now = NowMs();
     if (down_since == 0) {
         down_since = now;
     }
@@ -518,12 +740,12 @@ void PS4_SYSV_ABI InjectKeys(D1DetourRegisters*, u64) {
     static std::array<u8, 104> frames{};
     const u64 base = MemoryPatcher::g_eboot_address;
     const bool focus = GameHasFocus();
-    const u64 now = GetTickCount64();
+    const u64 now = NowMs();
     auto* keys = reinterpret_cast<u8*>(base + MouseState + 24);
     for (size_t i = 0; i < EngineKeys.size(); ++i) {
         bool down = false;
         for (const u16 vk : g_key_sources[i]) {
-            down = down || (focus && (GetAsyncKeyState(vk) & 0x8000) != 0);
+            down = down || (focus && HostKeyDown(vk));
         }
         if (!down) {
             down_since[i] = 0;
@@ -593,14 +815,70 @@ void LoadKeyMap() {
                  EngineKeyNames[engine]);
     }
 }
-#endif
 
 } // namespace
 
 void OnHostMouseMotion(float xrel, float yrel) {
-#ifdef _WIN32
     if (g_relative.load(std::memory_order_relaxed) == 1) {
         g_motion.Add(xrel, yrel); // raw counts: SDL's relative mode
+    }
+#ifndef _WIN32
+    else {
+        g_cursor_motion.Add(xrel, yrel); // the pointer's travel, for the menu cursor
+    }
+#endif
+}
+
+void OnHostEvent([[maybe_unused]] const SDL_Event& event) {
+#ifndef _WIN32
+    // Focus is the keyboard focus; losing it releases everything held, so nothing sticks.
+    const bool focus = SDL_GetKeyboardFocus() != nullptr;
+    if (!focus && g_focus.exchange(false)) {
+        g_buttons.store(0);
+        for (auto& key : g_keys) {
+            key.store(0, std::memory_order_relaxed);
+        }
+        g_ptr_moved.store(false);
+    } else if (focus) {
+        g_focus.store(true);
+    }
+    switch (event.type) {
+    case SDL_EVENT_MOUSE_MOTION: {
+        g_ptr_x.store(event.motion.x);
+        g_ptr_y.store(event.motion.y);
+        SDL_Window* window = SDL_GetWindowFromID(event.motion.windowID);
+        int w = 0, h = 0;
+        if (window != nullptr && SDL_GetWindowSize(window, &w, &h)) {
+            g_win_w.store(static_cast<float>(w));
+            g_win_h.store(static_cast<float>(h));
+        }
+        g_ptr_moved.store(true);
+        break;
+    }
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+    case SDL_EVENT_MOUSE_BUTTON_UP: {
+        // Our order: LMB, RMB, MMB, Mouse4, Mouse5.
+        static constexpr std::array<u8, 5> buttons{SDL_BUTTON_LEFT, SDL_BUTTON_RIGHT,
+                                                   SDL_BUTTON_MIDDLE, SDL_BUTTON_X1, SDL_BUTTON_X2};
+        for (u32 i = 0; i < buttons.size(); ++i) {
+            if (buttons[i] == event.button.button) {
+                if (event.button.down) {
+                    g_buttons.fetch_or(1u << i);
+                } else {
+                    g_buttons.fetch_and(~(1u << i));
+                }
+            }
+        }
+        break;
+    }
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        if (static_cast<size_t>(event.key.scancode) < g_keys.size()) {
+            g_keys[event.key.scancode].store(event.key.down ? 1 : 0, std::memory_order_relaxed);
+        }
+        break;
+    default:
+        break;
     }
 #endif
 }
@@ -633,23 +911,24 @@ void Install() {
     }
     if (const char* raw = std::getenv("D1_MOUSE_RAW"); raw && std::strcmp(raw, "0") == 0) {
         g_raw = false;
+#ifndef _WIN32
+        LOG_INFO(Input, "D1 mouse: D1_MOUSE_RAW=0 is Windows-only; using relative mouse mode");
+        g_raw = true; // warping the pointer back is not possible on Wayland
+#endif
     }
     const bool pc_layout = Input::D1PcLayout::Enabled();
     g_menu_esc = pc_layout;
     if (EnvOn("D1_KBM")) {
-#ifdef _WIN32
         LoadKeyMap();
         if (InstallD1Detour(KbmSite, KbmSpan, InjectKeys)) {
             LOG_INFO(Input, "D1 KBM: the engine's own keyboard layer is fed and enabled");
         } else {
             LOG_ERROR(Input, "D1 KBM: the builder detour was refused");
         }
-#endif
     }
     const bool buttons = pc_layout || EnvOn("D1_MOUSE_BUTTONS");
     const bool look = pc_layout || EnvOn("D1_MOUSE_LOOK");
     if (pc_layout || EnvOn("D1_MOUSE_CURSOR") || look || buttons) {
-#ifdef _WIN32
         if (InstallD1Detour(CursorSite, CursorSpan, MoveCursor)) {
             LOG_INFO(Input, "D1 mouse: the menu cursor follows the host mouse (sensitivity {})",
                      g_sensitivity);
@@ -665,7 +944,12 @@ void Install() {
             }
         }
         if (look) {
-            if (InstallD1Detour(LookSite, LookSpan, g_raw ? MouseLookRaw : MouseLook)) {
+#ifdef _WIN32
+            const auto look_detour = g_raw ? MouseLookRaw : MouseLook;
+#else
+            const auto look_detour = MouseLookRaw;
+#endif
+            if (InstallD1Detour(LookSite, LookSpan, look_detour)) {
                 LOG_INFO(Input,
                          "D1 mouse: mouse look in gameplay (player 0, look-rate route, {}; "
                          "sensitivity {}, aiming x{}{})",
@@ -675,9 +959,6 @@ void Install() {
                 LOG_ERROR(Input, "D1 mouse: the look detour was refused");
             }
         }
-#else
-        LOG_ERROR(Input, "D1 mouse: D1_MOUSE_CURSOR is Windows-only for now");
-#endif
         return;
     }
     if (EnvOn("D1_MOUSE_PROBE") && !InstallD1Detour(CursorSite, CursorSpan, ProbeCursor)) {

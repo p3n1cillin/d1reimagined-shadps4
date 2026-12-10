@@ -54,8 +54,7 @@ float look_sensitivity = 1.0f, ads_sensitivity = 1.0f;
 bool invert_y = false;
 bool mouse_saved = false; // the config had mouse settings: applied on the first frame
 bool mouse_applied = false;
-int stats_mode = 0;     // 0 off, 1 FPS, 2 full
-int master_volume = -1; // -1: not set in the panel; the emulator's own volume setting is untouched
+int stats_mode = 0; // 0 off, 1 FPS, 2 full
 constexpr std::array<const char*, 3> StatsNames = {"Off", "FPS only", "Full"};
 bool fov_touched = false; // only write 0x18DCA70 override when custom FOV is enabled or unticked
 // 0x526FE0 each time the camera director takes the view's field of view (0x8F030A, 0x8F3EF7).
@@ -95,18 +94,15 @@ bool Save() {
     try {
         const auto& res = Resolutions[selected_resolution];
         const std::string original = ReadConfig();
-        nlohmann::json video = {{"fps", selected_rate},
-                                {"width", res.width},
-                                {"height", res.height},
-                                {"fov", fov_degrees},
-                                {"look_sensitivity", look_sensitivity},
-                                {"ads_sensitivity", ads_sensitivity},
-                                {"invert_y", invert_y},
-                                {"stats", stats_mode}};
-        if (master_volume >= 0) {
-            video["volume"] = master_volume;
-        }
-        const std::string changed = WithVideoConfig(original, video);
+        const std::string changed =
+            WithVideoConfig(original, {{"fps", selected_rate},
+                                       {"width", res.width},
+                                       {"height", res.height},
+                                       {"fov", fov_degrees},
+                                       {"look_sensitivity", look_sensitivity},
+                                       {"ads_sensitivity", ads_sensitivity},
+                                       {"invert_y", invert_y},
+                                       {"stats", stats_mode}});
         auto tmp = ConfigPath();
         tmp += ".d1-video.tmp";
         {
@@ -693,15 +689,14 @@ void DrawMouseTab() {
 void DrawAudioTab() {
     Heading("Volume");
     Label("Master volume");
-    int volume = master_volume >= 0 ? master_volume : EmulatorSettings.GetVolumeSlider();
-    ImGui::SliderInt("##volume", &volume, 0, 100, "%d %%");
+    int volume = std::clamp(EmulatorSettings.GetVolumeSlider(), 0, 100);
+    ImGui::SliderInt("##volume", &volume, 0, 100, "%d %%", ImGuiSliderFlags_AlwaysClamp);
     if (ImGui::IsItemEdited()) {
-        master_volume = volume;
-        EmulatorSettings.SetVolumeSlider(volume, false);
+        EmulatorSettings.SetVolumeSlider(std::clamp(volume, 0, 100), false);
         Libraries::AudioOut::AdjustVol();
     }
     if (ImGui::IsItemDeactivatedAfterEdit()) {
-        Save();
+        EmulatorSettings.Save();
     }
     Help("The emulator's output volume. The game's own volume settings still apply.");
 }
@@ -768,10 +763,6 @@ void Install() {
             const float fov = video.value("fov", 0.0f);
             fov_degrees = fov >= FovMin && fov <= FovMax ? fov : 0.0f;
             stats_mode = std::clamp(video.value("stats", 0), 0, 2);
-            if (video.contains("volume")) {
-                master_volume = std::clamp(video.value("volume", 100), 0, 100);
-                EmulatorSettings.SetVolumeSlider(master_volume, false);
-            }
             if (video.contains("look_sensitivity")) {
                 look_sensitivity = std::clamp(video.value("look_sensitivity", 1.0f), 0.05f, 10.0f);
                 ads_sensitivity = std::clamp(video.value("ads_sensitivity", 1.0f), 0.05f, 10.0f);

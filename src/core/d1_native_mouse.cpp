@@ -683,7 +683,7 @@ std::array<Key, 21> ReplayKeys(u32 act) {
     static std::array<u64, 21> down_since{};
     static std::array<u8, 21> frames{};
     std::array<Key, 21> out{};
-    const u64 now = GetTickCount64();
+    const u64 now = NowMs();
     for (size_t i = 0; i < out.size(); ++i) {
         if ((act & (1u << i)) == 0) {
             down_since[i] = 0;

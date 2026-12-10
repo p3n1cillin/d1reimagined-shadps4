@@ -69,6 +69,8 @@ Leave the mouse buttons and Esc out of that file: the D1 mouse layer handles the
 confirm and go back in menus and fire and aim in play. The emulator's own hotkeys are in
 `user/input_config/global.ini` (F2-F12, Delete, keypad +/-), and the layout leaves them free. F4
 removes the virtual user, which signs the player out, so don't bind it to a game action.
+The test-only teleport (`D1_TELEPORT=1`, F10 > Testing) uses F1, which the emulator leaves free; it
+used F7 before, which is upstream's mouse-to-joystick toggle, so re-locking the mouse also teleported.
 
 ## Mouse look
 

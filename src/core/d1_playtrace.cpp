@@ -658,7 +658,7 @@ void NoteCrash(std::uint32_t code, const void* address) noexcept {
                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                static_cast<LPCSTR>(address), &module) &&
             GetModuleFileNameA(module, name, MAX_PATH) != 0) {
-            const char* slash = std::strrchr(name, '\');
+            const char* slash = std::strrchr(name, '\\');
             where = fmt::format("{}+{:#x}", slash ? slash + 1 : name,
                                 at - reinterpret_cast<std::uintptr_t>(module));
         } else

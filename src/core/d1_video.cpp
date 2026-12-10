@@ -826,7 +826,9 @@ bool ProcessEvent(const SDL_Event& event) {
     if (D1Controls::ProcessEvent(event, IsOpen())) {
         return true; // D1: the key a Controls rebind waited for
     }
-    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F7 &&
+    // D1: F1, not F7: F7 is upstream's mouse-to-joystick toggle (global.ini), which players press
+    // to free and re-lock the mouse; sharing it teleported them each time.
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F1 &&
         D1Teleport::Enabled()) {
         D1Teleport::Press();
     }

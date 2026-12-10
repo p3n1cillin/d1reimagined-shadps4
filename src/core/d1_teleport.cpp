@@ -277,7 +277,7 @@ void DrawTab() {
         Press();
     }
     ImGui::Unindent(190.0f);
-    ImGui::TextDisabled("Hotkey: F7");
+    ImGui::TextDisabled("Hotkey: F1 (F7 stays the emulator's mouse toggle)");
     std::string shown_status;
     {
         std::lock_guard lock{status_mutex};

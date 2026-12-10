@@ -52,6 +52,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -189,7 +190,20 @@ void PS4_SYSV_ABI OnHandleSlotNull2(D1DetourRegisters*, u64) {
 #ifdef _WIN32
 bool Readable(u64 address, size_t bytes);
 
+void CountStaleNodeCheck() {
+    using Clock = std::chrono::steady_clock;
+    static const auto start = Clock::now();
+    static std::atomic<u64> checks{0};
+    static std::atomic<bool> reported{false};
+    const u64 n = checks.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!reported.load(std::memory_order_relaxed) &&
+        Clock::now() - start >= std::chrono::seconds(60) && !reported.exchange(true)) {
+        LOG_INFO(Core, "D1 stale-node guard: {} checks in 60 s ({}/s)", n, n / 60);
+    }
+}
+
 void PS4_SYSV_ABI OnStaleNodeFirst(D1DetourRegisters* regs, u64) {
+    CountStaleNodeCheck();
     if (Readable(regs->rax, StaleNodeBytes)) {
         return;
     }
@@ -202,6 +216,7 @@ void PS4_SYSV_ABI OnStaleNodeFirst(D1DetourRegisters* regs, u64) {
 }
 
 void PS4_SYSV_ABI OnStaleNodeSecond(D1DetourRegisters* regs, u64) {
+    CountStaleNodeCheck();
     if (Readable(regs->r15, StaleNodeBytes)) {
         return;
     }

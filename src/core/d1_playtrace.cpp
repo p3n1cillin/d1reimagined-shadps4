@@ -334,8 +334,9 @@ void StartRecording(const char* path) {
     g_start_ticks.store(Clock::now().time_since_epoch().count());
     std::string rev = Common::g_scm_rev;
     rev = rev.empty() ? "unknown" : rev.substr(0, 8);
-    // "build" names the one game build this recorder supports (the one IsSupportedD1Build checks); it is
-    // not read from the running game, which may not be loaded yet here. Positions are only read on it.
+    // "build" names the one game build this recorder supports (the one IsSupportedD1Build checks);
+    // it is not read from the running game, which may not be loaded yet here. Positions are only
+    // read on it.
     g_buffer = fmt::format("# d1-playtrace 1\n# start_utc {}\n# build 56578.17.04.12.1251\n"
                            "# emulator {}\n# rate_hz {}\n"
                            "H t frame ft btn lx ly rx ry l2 r2 act mdx mdy x y z yaw\n",

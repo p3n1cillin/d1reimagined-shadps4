@@ -36,6 +36,9 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__linux__)
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 extern std::unique_ptr<Vulkan::Presenter> presenter; // the emulator's (devtools/layer.cpp)
@@ -233,8 +236,27 @@ bool IsReadablePtr(u64 address, size_t size) {
         cursor = reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
     }
     return true;
+#elif defined(__linux__)
+    // Linux: the same question VirtualQuery answers. Reading our own memory with process_vm_readv
+    // fails on an unmapped or unreadable page instead of crashing; one byte per page. Any failure
+    // (EFAULT, or ENOSYS/EPERM under a container or seccomp profile) counts as unreadable: a false
+    // negative only skips the FOV write, a false positive can crash.
+    if (size == 0 || address + size < address) {
+        return false;
+    }
+    const u64 page = static_cast<u64>(sysconf(_SC_PAGESIZE));
+    const u64 end = address + size;
+    for (u64 cursor = address & ~(page - 1); cursor < end; cursor += page) {
+        u8 byte = 0;
+        iovec local{&byte, 1};
+        iovec remote{reinterpret_cast<void*>(cursor < address ? address : cursor), 1};
+        if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != 1) {
+            return false;
+        }
+    }
+    return true;
 #else
-    return false;
+    return false; // other platforms (macOS): the FOV slider stays as it is
 #endif
 }
 

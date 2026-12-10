@@ -24,10 +24,12 @@ separated by single spaces.
   before the second flip.
 - `btn` the pad button mask and `lx ly rx ry l2 r2` the axes (0-255, sticks centre 128), exactly as
   the game's read returns them. Keyboard keys that go through the pad config appear here.
-- `act` the held mask (hex) of the D1 PC layer's mouse and Esc actions merged into the game's action
-  records (`D1_MOUSE_BUTTONS` / `D1_PC_LAYOUT`): bit = the action's index in that table (0 = L2/aim,
-  1 = R2/fire in play; menus swap LMB/RMB to 10/11; 9 = R3, 12 = square, 11 = circle, 6 = options).
-  0 when the merge is not installed.
+- `act` the held mask (hex) of the engine control index from the mouse and Esc merge: bit i is set when
+  control i of the game's 21-slot action record is held by a mouse button or Esc through the D1 merge
+  (`D1_MOUSE_BUTTONS` / `D1_PC_LAYOUT`). In play: 0 = L2/aim (RMB), 1 = R2/fire (LMB), 9 = R3 (MMB),
+  12 = square (Mouse4), 11 = circle (Mouse5), 6 = options (Esc); with a menu cursor up LMB/RMB move to
+  10/11 and Esc is 11. Keyboard keys go through the pad config and appear in `btn`, not `act`. 0 when the
+  merge is not installed. A replay feeds the same mask back through the merge.
 - `mdx mdy` raw mouse counts summed since the previous `S` line, as the native mouse look sees them
   (only while the layer has asked for relative mouse mode).
 - `x y z yaw` the local Guardian's position (metres, 3 decimals) and facing (radians, 4 decimals), each

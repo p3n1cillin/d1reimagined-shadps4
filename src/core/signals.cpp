@@ -568,6 +568,11 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
                                address != nullptr && std::memcmp(address, "\x0F\x0B", 2) == 0;
         D1PlayTrace::NoteCrash(static_cast<std::uint32_t>(code), address); // D1
         D1WriteCrashFile(code, address, pExp, guest_context);
+        if (g_curthread == nullptr && (code == 0xC0000374 /* STATUS_HEAP_CORRUPTION */ ||
+                                       code == EXCEPTION_ACCESS_VIOLATION)) {
+            // D1: a host-thread fault may hold the heap lock; Shutdown() would deadlock on it.
+            TerminateProcess(GetCurrentProcess(), code);
+        }
         LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}{}", code, address,
                      guest_ud2 ? " (the guest's own fatal-error ud2: it ended itself)" : "");
         Common::Singleton<Core::Emulator>::Instance()->Shutdown();

@@ -160,6 +160,7 @@ std::atomic<float> g_ptr_y{0.0f};
 std::atomic<float> g_win_w{0.0f};
 std::atomic<float> g_win_h{0.0f};
 std::atomic<bool> g_ptr_moved{false};
+std::atomic<bool> g_look_installed{false}; // MouseLookRaw owns relative mode when it is
 MotionAccumulator g_cursor_motion; // pointer travel while not in relative mode (the menu cursor)
 
 bool HostButtonDown(size_t i) {
@@ -842,8 +843,17 @@ void OnHostEvent([[maybe_unused]] const SDL_Event& event) {
     } else if (focus) {
         g_focus.store(true);
     }
+    // Cursor-only mode (no look detour) has nothing else to release relative mode once the menu
+    // cursor stops updating, so release it here, on the main thread.
+    if (!g_look_installed.load() && g_relative.load() == 1 && !CursorActive()) {
+        g_relative.store(0);
+        ApplyRelativeMode(nullptr);
+    }
     switch (event.type) {
     case SDL_EVENT_MOUSE_MOTION: {
+        if (g_relative.load(std::memory_order_relaxed) == 1) {
+            break; // relative motion carries no pointer position (it would be stale later)
+        }
         g_ptr_x.store(event.motion.x);
         g_ptr_y.store(event.motion.y);
         SDL_Window* window = SDL_GetWindowFromID(event.motion.windowID);
@@ -950,6 +960,9 @@ void Install() {
             const auto look_detour = MouseLookRaw;
 #endif
             if (InstallD1Detour(LookSite, LookSpan, look_detour)) {
+#ifndef _WIN32
+                g_look_installed.store(true);
+#endif
                 LOG_INFO(Input,
                          "D1 mouse: mouse look in gameplay (player 0, look-rate route, {}; "
                          "sensitivity {}, aiming x{}{})",

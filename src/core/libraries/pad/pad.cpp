@@ -4,6 +4,7 @@
 #include "common/elf_info.h"
 #include "common/logging/log.h"
 #include "common/singleton.h"
+#include "core/d1_playtrace.h"
 #include "core/d1_video.h"
 #include "core/emulator_settings.h"
 #include "core/libraries/libs.h"
@@ -432,6 +433,30 @@ int ProcessStates(OrbisPadData* pData, const Input::State* states, s32 num) {
     return num;
 }
 
+// D1: records pad 0's latest entry and, during a replay, replaces every returned entry.
+static void TracePadRead(OrbisPadData* pData, int count) {
+    OrbisPadData& latest = pData[count - 1];
+    Core::D1PlayTrace::PadFrame frame{static_cast<u32>(latest.buttons),
+                                      latest.leftStick.x,
+                                      latest.leftStick.y,
+                                      latest.rightStick.x,
+                                      latest.rightStick.y,
+                                      latest.analogButtons.l2,
+                                      latest.analogButtons.r2};
+    const bool intercepted = latest.buttons == OrbisPadButtonDataOffset::Intercepted;
+    Core::D1PlayTrace::OnPadRead(frame, intercepted);
+    if (!Core::D1PlayTrace::ReplayActive() || intercepted) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        pData[i].buttons = static_cast<OrbisPadButtonDataOffset>(frame.buttons);
+        pData[i].leftStick = {frame.lx, frame.ly};
+        pData[i].rightStick = {frame.rx, frame.ry};
+        pData[i].analogButtons.l2 = frame.l2;
+        pData[i].analogButtons.r2 = frame.r2;
+    }
+}
+
 int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     LOG_TRACE(Lib_Pad, "called");
     if (pData == nullptr || num < 1 || num > ORBIS_PAD_MAX_DATA_NUM) {
@@ -444,7 +469,12 @@ int PS4_SYSV_ABI scePadRead(s32 handle, OrbisPadData* pData, s32 num) {
     auto& controller = *it->second;
     std::array<Input::State, ORBIS_PAD_MAX_DATA_NUM> states;
     const int ret_num = controller.ReadStates(states.data(), num);
-    return ProcessStates(pData, states.data(), ret_num);
+    const int result = ProcessStates(pData, states.data(), ret_num);
+    if (Core::D1PlayTrace::Enabled() && result > 0 &&
+        &controller == (*Common::Singleton<GameControllers>::Instance())[0]) {
+        TracePadRead(pData, result); // D1: play trace / replay (D1_PLAYTRACE, D1_PADREPLAY)
+    }
+    return result;
 }
 
 int PS4_SYSV_ABI scePadReadBlasterForTracker() {

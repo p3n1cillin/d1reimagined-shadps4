@@ -1,15 +1,85 @@
 // SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
 #include "common/assert.h"
+#include "common/d1_trace.h"
 #include "common/debug.h"
+#include "common/logging/log.h"
 #include "common/thread.h"
 #include "imgui/renderer/texture_manager.h"
 #include "video_core/renderer_vulkan/d1_draw_perf.h"
+#include "video_core/renderer_vulkan/d1_proc_profile.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
+#ifdef _WIN32
+extern "C" __declspec(dllimport) unsigned short __stdcall RtlCaptureStackBackTrace(
+    unsigned long frames_to_skip, unsigned long frames_to_capture, void** back_trace,
+    unsigned long* back_trace_hash);
+extern "C" __declspec(dllimport) void* __stdcall GetModuleHandleW(const wchar_t* name);
+#endif
+
 namespace Vulkan {
+
+// D1_DRAW_STATS=2: counts the call stacks that reach here (image offsets), logged every 5 s.
+template <int Id>
+static void D1NoteCaller(const char* label) {
+#ifdef _WIN32
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_DRAW_STATS");
+        return v && std::string_view{v} == "2";
+    }();
+    if (!enabled) {
+        return;
+    }
+    // Three frames above this one: the function D1Sync was inlined into and its callers.
+    std::array<void*, 4> frames{};
+    const u32 n = RtlCaptureStackBackTrace(1, 4, frames.data(), nullptr);
+    const u64 image = reinterpret_cast<u64>(GetModuleHandleW(nullptr));
+    std::array<u64, 4> key{};
+    for (u32 i = 0; i < n && i < 4; ++i) {
+        key[i] = reinterpret_cast<u64>(frames[i]) - image;
+    }
+    static std::mutex mutex;
+    static std::map<std::array<u64, 4>, u64> counts;
+    static auto last = std::chrono::steady_clock::now();
+    std::scoped_lock lock{mutex};
+    ++counts[key];
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last < std::chrono::seconds(5)) {
+        return;
+    }
+    last = now;
+    std::vector<std::pair<u64, std::array<u64, 4>>> top;
+    for (const auto& [k, c] : counts) {
+        top.emplace_back(c, k);
+    }
+    std::sort(top.begin(), top.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::string line;
+    for (size_t i = 0; i < top.size() && i < 8; ++i) {
+        const auto& k = top[i].second;
+        line += fmt::format(" {}x[{:x} {:x} {:x} {:x}]", top[i].first, k[0], k[1], k[2], k[3]);
+    }
+    LOG_INFO(Render_Vulkan, "D1 {} in 5 s by caller:{}", label, line);
+    counts.clear();
+#endif
+}
+
+void Scheduler::D1NoteWait() {
+    D1NoteCaller<0>("recorder waits");
+}
+
+/// Records vkCmdBeginRendering for `state` (BeginRendering, here or on the recording thread).
+static void RecordBeginRendering(vk::CommandBuffer cmdbuf, const RenderState& render_state);
 
 std::mutex Scheduler::submit_mutex;
 
@@ -18,25 +88,76 @@ Scheduler::Scheduler(const Instance& instance)
 #if TRACY_GPU_ENABLED
     profiler_scope = reinterpret_cast<tracy::VkCtxScope*>(std::malloc(sizeof(tracy::VkCtxScope)));
 #endif
+    dynamic_state.d1_also = &d1_rec_dynamic_state; // D1_DEFER_DYNAMIC_STATE
     BeginSession();
     priority_pending_ops_thread =
         std::jthread(std::bind_front(&Scheduler::PriorityPendingOpsThread, this));
 }
 
 Scheduler::~Scheduler() {
+    D1Sync();
+    d1_recorder.reset(); // stops the recording thread
 #if TRACY_GPU_ENABLED
     std::free(profiler_scope);
 #endif
+}
+
+// D1_DRAW_STATS=2: why a render pass ended for a new one (what differs), logged every 5 s.
+static void D1NotePassChange(const RenderState& a, const RenderState& b) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_DRAW_STATS");
+        return v && std::string_view{v} == "2";
+    }();
+    if (!enabled) {
+        return;
+    }
+    static std::array<u64, 6> counts{};
+    static auto last = std::chrono::steady_clock::now();
+    bool views = a.num_color_attachments != b.num_color_attachments ||
+                 a.depth_stencil_attachment.image_view != b.depth_stencil_attachment.image_view;
+    bool layouts =
+        a.depth_stencil_attachment.image_layout != b.depth_stencil_attachment.image_layout;
+    bool clears = a.depth_stencil_attachment.is_clear != b.depth_stencil_attachment.is_clear ||
+                  a.depth_stencil_attachment.clear_value != b.depth_stencil_attachment.clear_value;
+    for (u32 i = 0; i < 8; ++i) {
+        const auto& x = a.color_attachments[i];
+        const auto& y = b.color_attachments[i];
+        views |= x.image_view != y.image_view;
+        layouts |= x.image_layout != y.image_layout;
+        clears |= x.is_clear != y.is_clear || x.clear_value != y.clear_value;
+    }
+    const bool dims = a.width != b.width || a.height != b.height || a.num_layers != b.num_layers;
+    ++counts[views ? 0 : layouts ? 1 : clears ? 2 : dims ? 3 : 4];
+    if (std::chrono::steady_clock::now() - last > std::chrono::seconds(5)) {
+        last = std::chrono::steady_clock::now();
+        LOG_INFO(Render_Vulkan,
+                 "D1 render pass changes in 5 s: targets {}, layouts only {}, clears only {}, size "
+                 "only {}, other {}",
+                 counts[0], counts[1], counts[2], counts[3], counts[4]);
+        counts.fill(0);
+    }
 }
 
 void Scheduler::BeginRendering(const RenderState& new_state) {
     if (is_rendering && render_state == new_state) {
         return;
     }
+    if (is_rendering) {
+        D1NotePassChange(render_state, new_state);
+    }
     EndRendering();
     is_rendering = true;
     render_state = new_state;
 
+    // D1_GPU_THREADS: inside a draw the recording thread records it, from a copy of the state.
+    if (D1Cmd{*this}.Push(
+            [state = render_state](vk::CommandBuffer c) { RecordBeginRendering(c, state); })) {
+        return;
+    }
+    RecordBeginRendering(CommandBuffer(), render_state);
+}
+
+static void RecordBeginRendering(vk::CommandBuffer cmdbuf, const RenderState& render_state) {
     std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
     for (u32 i = 0; i < render_state.num_color_attachments; ++i) {
         const auto& cb = render_state.color_attachments[i];
@@ -81,18 +202,28 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
         .pStencilAttachment = db.has_stencil ? &stencil_attachment : nullptr,
     };
 
-    CommandBuffer().beginRendering(rendering_info);
+    cmdbuf.beginRendering(rendering_info);
 }
 
 void Scheduler::EndRendering() {
     if (!is_rendering) {
         return;
     }
+    // D1_FRAME_TRACE: a render pass ends, with the draws recorded in it.
+    const u64 d1_draws = std::exchange(d1_pass_draws, 0);
+    D1Trace::Mark("pass_end", d1_draws);
+    if (d1_draws <= 1) {
+        D1NoteCaller<1>("render passes of 0-1 draws ended"); // D1_DRAW_STATS=2
+    }
     is_rendering = false;
+    if (D1Cmd{*this}.Push([](vk::CommandBuffer c) { c.endRendering(); })) {
+        return;
+    }
     CommandBuffer().endRendering();
 }
 
 vk::CommandBuffer Scheduler::UploadCommandBuffer() {
+    D1Sync(); // D1_GPU_THREADS: one command pool, so one thread records at a time
     auto& upload_cmdbuf = sessions.back().upload;
     if (upload_cmdbuf) {
         return upload_cmdbuf;
@@ -186,18 +317,33 @@ void Scheduler::EndSession() {
         on_session();
     }
 
+    EndRendering();
+    D1Sync(); // D1_GPU_THREADS: everything queued is in the command buffer before it ends
     const auto& session = sessions.back();
     if (session.upload) {
         Check(session.upload.end());
     }
-
-    EndRendering();
     Check(session.primary.end());
 }
 
 void Scheduler::SubmitExecution(SubmitInfo& info) {
     D1DrawPerf::SplitScope d1_split{D1DrawPerf::SplitCat::Submit};
     D1DrawPerf::LockTimer d1_lock{D1DrawPerf::LockSite::Submit};
+    // D1_DRAW_STATS=2: time spent submitting (the recording thread's drain included).
+    struct D1SubmitTimer {
+        std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+        ~D1SubmitTimer() {
+            if (D1DrawPerf::StepStatsEnabled() && D1DrawPerf::t_gpu_thread) {
+                D1DrawPerf::Count(D1DrawPerf::Counter::SubmitNs,
+                                  std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - start)
+                                      .count());
+            }
+        }
+    } d1_submit_timer;
+    if (D1Rec::AsyncUpload()) {
+        D1Rec::UploadPool::Instance().Wait(); // D1_ASYNC_UPLOAD: staging data before submit
+    }
     std::scoped_lock lk{submit_mutex};
     d1_lock.Locked();
     const u64 signal_value = work_semaphore.NextTick();
@@ -290,7 +436,8 @@ void Scheduler::PriorityPendingOpsThread(std::stop_token stoken) {
     }
 }
 
-void DynamicState::Commit(const Instance& instance, const vk::CommandBuffer& cmdbuf) {
+template <typename Cmd>
+void DynamicValues::CommitTo(const Instance& instance, const Cmd& cmdbuf) {
     if (dirty_state.viewports) {
         dirty_state.viewports = false;
         cmdbuf.setViewportWithCount(viewports);
@@ -447,6 +594,342 @@ void DynamicState::Commit(const Instance& instance, const vk::CommandBuffer& cmd
                                                       ? vk::ImageAspectFlagBits::eColor
                                                       : vk::ImageAspectFlagBits::eNone);
     }
+}
+
+template void DynamicValues::CommitTo<vk::CommandBuffer>(const Instance&, const vk::CommandBuffer&);
+template void DynamicValues::CommitTo<D1NullCmd>(const Instance&, const D1NullCmd&);
+
+void Scheduler::D1BeginDeferred() {
+    if (!D1Rec::Enabled()) {
+        return;
+    }
+    if (!d1_recorder) {
+        d1_recorder = std::make_unique<D1Rec::Recorder>();
+        d1_recorder->Start([] {
+            Common::SetCurrentThreadName("shadPS4:GpuRecorder");
+            D1DrawPerf::StartThreadProfiler("recorder"); // D1_GPU_PROFILE=1
+            if (const char* prio = std::getenv("D1_GPU_PRIORITY"); prio && prio[0] == '1') {
+                Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
+            }
+        });
+        LOG_INFO(Render_Vulkan, "D1_GPU_THREADS: draw commands are recorded on a second thread");
+        D1ProcProfile::Start(); // D1_PROC_PROFILE=1
+    }
+    d1_deferring = true;
+}
+
+namespace {
+
+/// Bump layout of a variable-size command: a fixed head, then arrays, each 8-byte aligned.
+struct D1Layout {
+    std::size_t size = 0;
+    template <typename T>
+    std::size_t Add(std::size_t count) {
+        size = (size + alignof(T) - 1) & ~(alignof(T) - 1);
+        const std::size_t at = size;
+        size += sizeof(T) * count;
+        return at;
+    }
+};
+
+template <typename T>
+T* D1At(void* base, std::size_t offset) {
+    return reinterpret_cast<T*>(static_cast<std::byte*>(base) + offset);
+}
+
+/// Queues a variable-size command: `fill(payload)` writes it here, `run(payload)` records it on
+/// the recording thread. Returns false when not deferring.
+template <typename Fill>
+bool D1PushVar(const Scheduler& scheduler, std::size_t bytes, D1Rec::Recorder::Fn run,
+               Fill&& fill) {
+    D1Rec::Recorder* rec = scheduler.D1Deferring();
+    if (!rec) {
+        return false;
+    }
+    fill(rec->Alloc(bytes, run));
+    rec->Publish();
+    return true;
+}
+
+struct D1PushConstantsHead {
+    vk::CommandBuffer cmdbuf;
+    vk::PipelineLayout layout;
+    vk::ShaderStageFlags stages;
+    u32 offset;
+    u32 size;
+};
+
+struct D1PushDescHead {
+    vk::CommandBuffer cmdbuf;
+    vk::PipelineLayout layout;
+    vk::PipelineBindPoint bind_point;
+    u32 set;
+    u32 num_writes;
+    std::size_t writes_at;
+    std::size_t buffers_at;
+    std::size_t images_at;
+};
+
+struct D1VertexInputHead {
+    vk::CommandBuffer cmdbuf;
+    u32 num_bindings;
+    u32 num_attributes;
+    std::size_t bindings_at;
+    std::size_t attributes_at;
+};
+
+struct D1VertexBuffersHead {
+    vk::CommandBuffer cmdbuf;
+    u32 first;
+    u32 count;
+    bool with_sizes;
+    std::size_t buffers_at;
+    std::size_t offsets_at;
+    std::size_t sizes_at;
+    std::size_t strides_at;
+};
+
+struct D1BarrierHead {
+    vk::CommandBuffer cmdbuf;
+    vk::DependencyFlags flags;
+    u32 num_memory;
+    u32 num_buffer;
+    u32 num_image;
+    std::size_t memory_at;
+    std::size_t buffer_at;
+    std::size_t image_at;
+};
+
+} // namespace
+
+void D1Cmd::pushConstants(vk::PipelineLayout layout, vk::ShaderStageFlags stages, u32 offset,
+                          u32 size, const void* data) const {
+    D1Layout l;
+    l.Add<D1PushConstantsHead>(1);
+    const std::size_t data_at = l.Add<std::byte>(size);
+    const bool queued = D1PushVar(
+        scheduler, l.size,
+        [](void* p) {
+            const auto* h = static_cast<D1PushConstantsHead*>(p);
+            const std::size_t at = (sizeof(D1PushConstantsHead));
+            h->cmdbuf.pushConstants(h->layout, h->stages, h->offset, h->size,
+                                    D1At<const std::byte>(p, at));
+        },
+        [&](void* p) {
+            new (p) D1PushConstantsHead{scheduler.D1Primary(), layout, stages, offset, size};
+            std::memcpy(D1At<std::byte>(p, data_at), data, size);
+        });
+    if (!queued) {
+        scheduler.CommandBuffer().pushConstants(layout, stages, offset, size, data);
+    }
+}
+
+void D1Cmd::pushDescriptorSetKHR(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout,
+                                 u32 set, std::span<const vk::WriteDescriptorSet> writes) const {
+    u32 num_buffers = 0;
+    u32 num_images = 0;
+    for (const auto& w : writes) {
+        ASSERT(!w.pTexelBufferView && !w.pNext);
+        if (w.pBufferInfo) {
+            num_buffers += w.descriptorCount;
+        } else if (w.pImageInfo) {
+            num_images += w.descriptorCount;
+        }
+    }
+    D1Layout l;
+    l.Add<D1PushDescHead>(1);
+    const std::size_t writes_at = l.Add<vk::WriteDescriptorSet>(writes.size());
+    const std::size_t buffers_at = l.Add<vk::DescriptorBufferInfo>(num_buffers);
+    const std::size_t images_at = l.Add<vk::DescriptorImageInfo>(num_images);
+    const bool queued = D1PushVar(
+        scheduler, l.size,
+        [](void* p) {
+            const auto* h = static_cast<D1PushDescHead*>(p);
+            auto* w = D1At<vk::WriteDescriptorSet>(p, h->writes_at);
+            // The copied writes hold array indices where the pointers were.
+            for (u32 i = 0; i < h->num_writes; ++i) {
+                if (w[i].pBufferInfo) {
+                    const auto index = reinterpret_cast<std::uintptr_t>(w[i].pBufferInfo) - 1;
+                    w[i].pBufferInfo = D1At<vk::DescriptorBufferInfo>(p, h->buffers_at) + index;
+                } else if (w[i].pImageInfo) {
+                    const auto index = reinterpret_cast<std::uintptr_t>(w[i].pImageInfo) - 1;
+                    w[i].pImageInfo = D1At<vk::DescriptorImageInfo>(p, h->images_at) + index;
+                }
+            }
+            h->cmdbuf.pushDescriptorSetKHR(h->bind_point, h->layout, h->set,
+                                           std::span{w, h->num_writes});
+        },
+        [&](void* p) {
+            new (p) D1PushDescHead{scheduler.D1Primary(), layout,    bind_point, set,
+                                   u32(writes.size()),    writes_at, buffers_at, images_at};
+            auto* w = D1At<vk::WriteDescriptorSet>(p, writes_at);
+            auto* buffers = D1At<vk::DescriptorBufferInfo>(p, buffers_at);
+            auto* images = D1At<vk::DescriptorImageInfo>(p, images_at);
+            std::uintptr_t nb = 0;
+            std::uintptr_t ni = 0;
+            for (std::size_t i = 0; i < writes.size(); ++i) {
+                new (&w[i]) vk::WriteDescriptorSet{writes[i]};
+                if (writes[i].pBufferInfo) {
+                    std::memcpy(buffers + nb, writes[i].pBufferInfo,
+                                sizeof(vk::DescriptorBufferInfo) * writes[i].descriptorCount);
+                    w[i].pBufferInfo = reinterpret_cast<const vk::DescriptorBufferInfo*>(nb + 1);
+                    nb += writes[i].descriptorCount;
+                } else if (writes[i].pImageInfo) {
+                    std::memcpy(images + ni, writes[i].pImageInfo,
+                                sizeof(vk::DescriptorImageInfo) * writes[i].descriptorCount);
+                    w[i].pImageInfo = reinterpret_cast<const vk::DescriptorImageInfo*>(ni + 1);
+                    ni += writes[i].descriptorCount;
+                }
+            }
+        });
+    if (!queued) {
+        scheduler.CommandBuffer().pushDescriptorSetKHR(bind_point, layout, set, writes);
+    }
+}
+
+void D1Cmd::setVertexInputEXT(
+    std::span<const vk::VertexInputBindingDescription2EXT> bindings,
+    std::span<const vk::VertexInputAttributeDescription2EXT> attributes) const {
+    D1Layout l;
+    l.Add<D1VertexInputHead>(1);
+    const std::size_t bindings_at = l.Add<vk::VertexInputBindingDescription2EXT>(bindings.size());
+    const std::size_t attributes_at =
+        l.Add<vk::VertexInputAttributeDescription2EXT>(attributes.size());
+    const bool queued = D1PushVar(
+        scheduler, l.size,
+        [](void* p) {
+            const auto* h = static_cast<D1VertexInputHead*>(p);
+            h->cmdbuf.setVertexInputEXT(
+                std::span{D1At<const vk::VertexInputBindingDescription2EXT>(p, h->bindings_at),
+                          h->num_bindings},
+                std::span{D1At<const vk::VertexInputAttributeDescription2EXT>(p, h->attributes_at),
+                          h->num_attributes});
+        },
+        [&](void* p) {
+            new (p) D1VertexInputHead{scheduler.D1Primary(), u32(bindings.size()),
+                                      u32(attributes.size()), bindings_at, attributes_at};
+            std::memcpy(D1At<std::byte>(p, bindings_at), bindings.data(), bindings.size_bytes());
+            std::memcpy(D1At<std::byte>(p, attributes_at), attributes.data(),
+                        attributes.size_bytes());
+        });
+    if (!queued) {
+        scheduler.CommandBuffer().setVertexInputEXT(bindings, attributes);
+    }
+}
+
+static bool D1PushVertexBuffers(const Scheduler& scheduler, u32 first, u32 count,
+                                const vk::Buffer* buffers, const vk::DeviceSize* offsets,
+                                const vk::DeviceSize* sizes, const vk::DeviceSize* strides) {
+    const bool with_sizes = sizes != nullptr;
+    D1Layout l;
+    l.Add<D1VertexBuffersHead>(1);
+    const std::size_t buffers_at = l.Add<vk::Buffer>(count);
+    const std::size_t offsets_at = l.Add<vk::DeviceSize>(count);
+    const std::size_t sizes_at = l.Add<vk::DeviceSize>(with_sizes ? count : 0);
+    const std::size_t strides_at = l.Add<vk::DeviceSize>(with_sizes ? count : 0);
+    return D1PushVar(
+        scheduler, l.size,
+        [](void* p) {
+            const auto* h = static_cast<D1VertexBuffersHead*>(p);
+            const auto* b = D1At<const vk::Buffer>(p, h->buffers_at);
+            const auto* o = D1At<const vk::DeviceSize>(p, h->offsets_at);
+            if (h->with_sizes) {
+                h->cmdbuf.bindVertexBuffers2(h->first, h->count, b, o,
+                                             D1At<const vk::DeviceSize>(p, h->sizes_at),
+                                             D1At<const vk::DeviceSize>(p, h->strides_at));
+            } else {
+                h->cmdbuf.bindVertexBuffers(h->first, h->count, b, o);
+            }
+        },
+        [&](void* p) {
+            new (p) D1VertexBuffersHead{scheduler.D1Primary(),
+                                        first,
+                                        count,
+                                        with_sizes,
+                                        buffers_at,
+                                        offsets_at,
+                                        sizes_at,
+                                        strides_at};
+            std::memcpy(D1At<std::byte>(p, buffers_at), buffers, sizeof(vk::Buffer) * count);
+            std::memcpy(D1At<std::byte>(p, offsets_at), offsets, sizeof(vk::DeviceSize) * count);
+            if (with_sizes) {
+                std::memcpy(D1At<std::byte>(p, sizes_at), sizes, sizeof(vk::DeviceSize) * count);
+                std::memcpy(D1At<std::byte>(p, strides_at), strides,
+                            sizeof(vk::DeviceSize) * count);
+            }
+        });
+}
+
+void D1Cmd::bindVertexBuffers(u32 first, u32 count, const vk::Buffer* buffers,
+                              const vk::DeviceSize* offsets) const {
+    if (!D1PushVertexBuffers(scheduler, first, count, buffers, offsets, nullptr, nullptr)) {
+        scheduler.CommandBuffer().bindVertexBuffers(first, count, buffers, offsets);
+    }
+}
+
+void D1Cmd::bindVertexBuffers2(u32 first, u32 count, const vk::Buffer* buffers,
+                               const vk::DeviceSize* offsets, const vk::DeviceSize* sizes,
+                               const vk::DeviceSize* strides) const {
+    if (!D1PushVertexBuffers(scheduler, first, count, buffers, offsets, sizes, strides)) {
+        scheduler.CommandBuffer().bindVertexBuffers2(first, count, buffers, offsets, sizes,
+                                                     strides);
+    }
+}
+
+void D1Cmd::pipelineBarrier2(const vk::DependencyInfo& info) const {
+    ASSERT(!info.pNext);
+    D1Layout l;
+    l.Add<D1BarrierHead>(1);
+    const std::size_t memory_at = l.Add<vk::MemoryBarrier2>(info.memoryBarrierCount);
+    const std::size_t buffer_at = l.Add<vk::BufferMemoryBarrier2>(info.bufferMemoryBarrierCount);
+    const std::size_t image_at = l.Add<vk::ImageMemoryBarrier2>(info.imageMemoryBarrierCount);
+    const bool queued = D1PushVar(
+        scheduler, l.size,
+        [](void* p) {
+            const auto* h = static_cast<D1BarrierHead*>(p);
+            h->cmdbuf.pipelineBarrier2(vk::DependencyInfo{
+                .dependencyFlags = h->flags,
+                .memoryBarrierCount = h->num_memory,
+                .pMemoryBarriers = D1At<const vk::MemoryBarrier2>(p, h->memory_at),
+                .bufferMemoryBarrierCount = h->num_buffer,
+                .pBufferMemoryBarriers = D1At<const vk::BufferMemoryBarrier2>(p, h->buffer_at),
+                .imageMemoryBarrierCount = h->num_image,
+                .pImageMemoryBarriers = D1At<const vk::ImageMemoryBarrier2>(p, h->image_at),
+            });
+        },
+        [&](void* p) {
+            new (p) D1BarrierHead{scheduler.D1Primary(),
+                                  info.dependencyFlags,
+                                  info.memoryBarrierCount,
+                                  info.bufferMemoryBarrierCount,
+                                  info.imageMemoryBarrierCount,
+                                  memory_at,
+                                  buffer_at,
+                                  image_at};
+            std::memcpy(D1At<std::byte>(p, memory_at), info.pMemoryBarriers,
+                        sizeof(vk::MemoryBarrier2) * info.memoryBarrierCount);
+            std::memcpy(D1At<std::byte>(p, buffer_at), info.pBufferMemoryBarriers,
+                        sizeof(vk::BufferMemoryBarrier2) * info.bufferMemoryBarrierCount);
+            std::memcpy(D1At<std::byte>(p, image_at), info.pImageMemoryBarriers,
+                        sizeof(vk::ImageMemoryBarrier2) * info.imageMemoryBarrierCount);
+        });
+    if (!queued) {
+        scheduler.CommandBuffer().pipelineBarrier2(info);
+    }
+}
+
+void D1Cmd::commitDynamicState(const Instance& instance, DynamicState& state) const {
+    if (!scheduler.D1Deferring()) {
+        state.Commit(instance, scheduler.CommandBuffer());
+        return;
+    }
+    if (!state.AnyDirty()) {
+        return;
+    }
+    // The recording thread records from a copy; here the flags are cleared exactly as it will.
+    DynamicValues values = state;
+    state.CommitTo(instance, D1NullCmd{});
+    Push([values, &instance](vk::CommandBuffer c) mutable { values.CommitTo(instance, c); });
 }
 
 } // namespace Vulkan

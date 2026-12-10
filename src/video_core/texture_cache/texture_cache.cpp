@@ -661,8 +661,71 @@ std::tuple<ImageId, int, int> TextureCache::ResolveOverlap(const ImageInfo& imag
     return {merged_image_id, -1, -1};
 }
 
-ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
-    const auto new_image_id = slot_images.Insert(instance, runtime, slot_image_views, info);
+// D1_LUT_INPLACE=1 (with D1_LUT_FAST): the colour-grading LUT's grow chain (one array layer more
+// per draw, every frame) made a new image and copied the old layers in at each step: a copy, its
+// layout transitions and a render pass break each (~20,000 transitions a second in the Tower).
+// The new image is now made with room for as many layers as it is wide (the LUT is 32x32x32), and
+// the next steps grow it in place: same Vulkan image, larger info, re-registered, no copy. The
+// chain's matching (one layer more than the predecessor, same footprint per layer) is unchanged.
+static bool D1LutInPlace() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_LUT_INPLACE");
+        return v && v[0] == '1';
+    }();
+    return enabled;
+}
+
+ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id, bool d1_from_copy) {
+    if (d1_from_copy && D1LutInPlace()) {
+        auto& src = slot_images[image_id];
+        const auto& o = src.info;
+        if (src.d1_layer_capacity >= info.resources.layers && o.type == info.type &&
+            o.pixel_format == info.pixel_format && o.size == info.size &&
+            o.resources.levels == info.resources.levels &&
+            o.resources.layers < info.resources.layers && o.tile_mode == info.tile_mode) {
+            const bool tracked = !src.IsUntracked();
+            if (tracked) {
+                UntrackImage(image_id);
+            }
+            UnregisterImage(image_id);
+            const u32 old_layers = o.resources.layers;
+            auto& states = src.backing->subresource_states;
+            if (!states.empty()) {
+                // per-subresource states are indexed mip * layers + layer: re-index; the new
+                // layers start undefined (the draw that grew it writes them whole)
+                std::vector<Image::State> grown(info.resources.levels * info.resources.layers);
+                for (u32 mip = 0; mip < info.resources.levels; ++mip) {
+                    for (u32 layer = 0; layer < info.resources.layers; ++layer) {
+                        grown[mip * info.resources.layers + layer] =
+                            layer < old_layers ? states[mip * old_layers + layer] : Image::State{};
+                    }
+                }
+                states = std::move(grown);
+            }
+            const u32 capacity = src.d1_layer_capacity;
+            src.info = info;
+            src.d1_layer_capacity = capacity;
+            RegisterImage(image_id);
+            if (tracked) {
+                TrackImage(image_id);
+            }
+            // (same image and Vulkan image, still registered: bindings stay valid)
+            return image_id;
+        }
+    }
+    u32 d1_capacity = 0;
+    ImageInfo d1_alloc_info = info;
+    if (d1_from_copy && D1LutInPlace() && info.type == AmdGpu::ImageType::Color2D &&
+        info.size.width <= 64 && info.size.width > info.resources.layers) {
+        d1_capacity = info.size.width;
+        d1_alloc_info.resources.layers = d1_capacity;
+    }
+    const auto new_image_id =
+        slot_images.Insert(instance, runtime, slot_image_views, d1_capacity ? d1_alloc_info : info);
+    if (d1_capacity) {
+        slot_images[new_image_id].info = info; // registered and matched by its real layers
+        slot_images[new_image_id].d1_layer_capacity = d1_capacity;
+    }
     RegisterImage(new_image_id);
     if (D1Traced(info.guest_address)) {
         const auto& o = slot_images[image_id].info;
@@ -679,11 +742,17 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     // copying it would overwrite the fresh upload with old data.
     const bool src_has_gpu_data = src_image.HasGpuValidData();
 
-    RefreshImage(new_image);
+    if (d1_from_copy) {
+        // D1_LUT_FAST: no upload of guest memory the copy and the next draw overwrite.
+        new_image.flags &= ~ImageFlagBits::Dirty;
+        new_image.flags |= src_image.flags & ImageFlagBits::GpuModified;
+    } else {
+        RefreshImage(new_image);
+    }
 
     TrackImage(new_image_id);
     new_image.flags &= ~ImageFlagBits::Dirty;
-    if (src_has_gpu_data) {
+    if (src_has_gpu_data || d1_from_copy) {
         runtime.CopyImage(&src_image, &new_image);
     }
     FreeImage(image_id);
@@ -691,7 +760,10 @@ ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId image_id) {
     return new_image_id;
 }
 
-ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
+ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt, bool* d1_perfect) {
+    if (d1_perfect) {
+        *d1_perfect = false;
+    }
     const auto& info = desc.info;
 
     ASSERT(info.guest_address != 0);
@@ -754,7 +826,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
                 }
             }
             D1LutNote(true);
-            image_id = ExpandImage(info, pred);
+            // D1_LUT_FAST=1: layers 0..L-2 come from the copy and layer L-1 from this draw.
+            static const bool d1_lut_fast = [] {
+                const char* v = std::getenv("D1_LUT_FAST");
+                return v && v[0] == '1';
+            }();
+            image_id = ExpandImage(info, pred, d1_lut_fast);
             Image& image = slot_images[image_id];
             image.tick_accessed_last = scheduler.CurrentTick();
             TouchImage(image);
@@ -786,6 +863,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
         }
         image_id = cache_id;
     }
+    const ImageId d1_perfect_id = image_id; // D1_TEX_MEMO
 
     if (!image_id) {
         image_id = subrect_source;
@@ -967,6 +1045,11 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_fmt) {
     }
     if (view_slice > 0) {
         desc.view_info.range.base.layer = view_slice;
+    }
+    if (d1_perfect) {
+        // The perfect match itself, kept as it was (not expanded, replaced or re-created).
+        *d1_perfect = d1_perfect_id && image_id == d1_perfect_id && !exact_fmt &&
+                      !(image.info.resources < info.resources) && view_mip <= 0 && view_slice <= 0;
     }
 
     return image_id;
@@ -1231,11 +1314,18 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
     return sampler.Handle();
 }
 
+void TextureCache::D1MarkFound(ImageId image_id) {
+    // The LRU touch FindImage also does comes with the image's UpdateImage (FindTexture,
+    // FindRenderTarget, FindDepthTarget), which every remembered lookup goes on to.
+    slot_images[image_id].tick_accessed_last = scheduler.CurrentTick();
+}
+
 void TextureCache::RegisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),
                "Trying to register an already registered image");
     image.flags |= ImageFlagBits::Registered;
+    d1_generation.fetch_add(1, std::memory_order_acq_rel); // D1_TEX_MEMO
     image.memory_usage_counter = &total_used_memory;
     total_used_memory += Common::AlignUp(image.SizeBytes(), 1024);
     image_lru_cache.Insert(image, gc_tick);
@@ -1260,6 +1350,7 @@ void TextureCache::UnregisterImage(ImageId image_id) {
     ASSERT_MSG(True(image.flags & ImageFlagBits::Registered),
                "Trying to unregister an already unregistered image");
     image.flags &= ~ImageFlagBits::Registered;
+    d1_generation.fetch_add(1, std::memory_order_acq_rel); // D1_TEX_MEMO
     image.memory_usage_counter = nullptr;
     image_lru_cache.Free(image);
     total_used_memory -= Common::AlignUp(image.SizeBytes(), 1024);

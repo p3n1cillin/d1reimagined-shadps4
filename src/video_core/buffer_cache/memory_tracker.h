@@ -4,6 +4,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <vector>
 
@@ -22,6 +23,13 @@ public:
     explicit MemoryTracker(PageManager& tracker_)
         : tracker{&tracker_}, readbacks_mode{EmulatorSettings.GetReadbacksMode()} {}
     ~MemoryTracker() = default;
+    std::atomic<u64> d1_cpu_marks{0};
+
+    /// D1_GEOMETRY_MEMO: counts the calls that may mark memory CPU-modified (any thread). While
+    /// it stands still, no tracked range has become CPU-modified.
+    u64 D1CpuMarks() const noexcept {
+        return d1_cpu_marks.load(std::memory_order_acquire);
+    }
 
     /// Returns true if a region has been modified from the GPU
     bool IsRegionGpuModified(VAddr cpu_addr, u64 size) noexcept {
@@ -46,6 +54,7 @@ public:
 
     /// Unmark region as modified from the host GPU
     void UnmarkRegionAsGpuModified(VAddr cpu_addr, u64 size, bool is_write) noexcept {
+        d1_cpu_marks.fetch_add(is_write ? 1 : 0, std::memory_order_relaxed);
         IteratePages(cpu_addr, size, [is_write](RegionManager* manager, u64 offset, u64 size) {
             if (is_write) {
                 manager->template ChangeRegionState<StateOp::Set, StateOp::Clear>(offset, size);
@@ -57,6 +66,7 @@ public:
 
     /// Mark region as modified from the CPU
     void MarkRegionAsCpuModified(VAddr cpu_addr, u64 size) noexcept {
+        d1_cpu_marks.fetch_add(1, std::memory_order_relaxed);
         IteratePages(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {
             manager->template ChangeRegionState<StateOp::Set, StateOp::None>(offset, size);
         });
@@ -64,6 +74,7 @@ public:
 
     /// Removes all protection from a page and ensures GPU data has been flushed if requested
     void InvalidateRegion(VAddr cpu_addr, u64 size, auto&& on_flush) noexcept {
+        d1_cpu_marks.fetch_add(1, std::memory_order_relaxed);
         if (readbacks_mode == GpuReadbacksMode::Disabled) {
             return MarkRegionAsCpuModified(cpu_addr, size);
         }

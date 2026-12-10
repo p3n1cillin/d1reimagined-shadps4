@@ -10,6 +10,11 @@
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
 
+#include <algorithm>
+#include <chrono>
+#include <map>
+#include <string>
+#include <vector>
 #include <vulkan/vulkan_format_traits.hpp>
 
 namespace Vulkan {
@@ -125,6 +130,18 @@ void Runtime::TickFrame() {
     staging_pool.TickFrame();
 }
 
+// D1_DEFER_TRANSFERS=1 (with D1_GPU_THREADS=2): buffer copies, fills and updates and image
+// uploads made while a draw is being prepared (vertex, index and constant data, new textures) are
+// queued to the recording thread like the draw's own commands, instead of waiting for it (or
+// recording everything it has queued on this thread) first.
+static bool D1DeferTransfers() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_DEFER_TRANSFERS");
+        return v && std::string_view{v} == "1";
+    }();
+    return enabled;
+}
+
 void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* dst,
                          std::span<const vk::BufferCopy> copies) {
     scheduler.EndRendering();
@@ -138,8 +155,14 @@ void Runtime::CopyBuffer(const VideoCore::Buffer* src, const VideoCore::Buffer* 
         FlushBarriers();
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.copyBuffer(src->Handle(), dst->Handle(), copies);
+    if (D1DeferTransfers()) {
+        D1Cmd{scheduler}.Run([src_buf = src->Handle(), dst_buf = dst->Handle(),
+                              list = std::vector<vk::BufferCopy>(copies.begin(), copies.end())](
+                                 vk::CommandBuffer c) { c.copyBuffer(src_buf, dst_buf, list); });
+    } else {
+        const auto cmdbuf = scheduler.CommandBuffer();
+        cmdbuf.copyBuffer(src->Handle(), dst->Handle(), copies);
+    }
 
     for (const auto& copy : copies) {
         AccessBuffer(src, copy.srcOffset, copy.size, vk::PipelineStageFlagBits2::eCopy,
@@ -156,8 +179,14 @@ void Runtime::FillBuffer(const VideoCore::Buffer* dst, u64 offset, u64 size, u32
         FlushBarriers();
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.fillBuffer(dst->Handle(), offset, size, value);
+    if (D1DeferTransfers()) {
+        D1Cmd{scheduler}.Run([dst_buf = dst->Handle(), offset, size, value](vk::CommandBuffer c) {
+            c.fillBuffer(dst_buf, offset, size, value);
+        });
+    } else {
+        const auto cmdbuf = scheduler.CommandBuffer();
+        cmdbuf.fillBuffer(dst->Handle(), offset, size, value);
+    }
 
     AccessBuffer(dst, offset, size, vk::PipelineStageFlagBits2::eClear,
                  vk::AccessFlagBits2::eTransferWrite);
@@ -170,8 +199,14 @@ void Runtime::InlineData(VideoCore::Buffer* dst, u64 offset, u32 value) {
         FlushBarriers();
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.updateBuffer(dst->Handle(), offset, sizeof(value), &value);
+    if (D1DeferTransfers()) {
+        D1Cmd{scheduler}.Run([dst_buf = dst->Handle(), offset, value](vk::CommandBuffer c) {
+            c.updateBuffer(dst_buf, offset, sizeof(value), &value);
+        });
+    } else {
+        const auto cmdbuf = scheduler.CommandBuffer();
+        cmdbuf.updateBuffer(dst->Handle(), offset, sizeof(value), &value);
+    }
 
     AccessBuffer(dst, offset, sizeof(value), vk::PipelineStageFlagBits2::eCopy,
                  vk::AccessFlagBits2::eTransferWrite);
@@ -192,7 +227,56 @@ bool Runtime::Transit(VideoCore::Image* image, VideoCore::Image::BackingImage* b
         image->InvalidateSubrects();
     }
     image->GetBarriers(image_barriers, *backing, dst_layout, dst_access, dst_stage, subres_range);
+    if (image_barriers.size() != prev_num_barriers) {
+        D1NoteTransitions(image, prev_num_barriers);
+    }
     return image_barriers.size() != prev_num_barriers;
+}
+
+// D1_DRAW_STATS=2: the image transitions made, by image and old -> new layout and access,
+// logged every 5 s (most frequent first).
+void Runtime::D1NoteTransitions(const VideoCore::Image* image, size_t first) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_DRAW_STATS");
+        return v && std::string_view{v} == "2";
+    }();
+    if (!enabled) {
+        return;
+    }
+    struct Key {
+        VAddr addr;
+        u32 w, h;
+        vk::ImageLayout from, to;
+        u64 from_access, to_access;
+        auto operator<=>(const Key&) const = default;
+    };
+    static std::map<Key, u64> counts;
+    static auto last = std::chrono::steady_clock::now();
+    for (size_t i = first; i < image_barriers.size(); ++i) {
+        const auto& b = image_barriers[i];
+        ++counts[Key{image->info.guest_address, image->info.size.width, image->info.size.height,
+                     b.oldLayout, b.newLayout, u64(VkAccessFlags2(b.srcAccessMask)),
+                     u64(VkAccessFlags2(b.dstAccessMask))}];
+    }
+    if (std::chrono::steady_clock::now() - last < std::chrono::seconds(5)) {
+        return;
+    }
+    last = std::chrono::steady_clock::now();
+    std::vector<std::pair<u64, Key>> top;
+    for (const auto& [k, n] : counts) {
+        top.emplace_back(n, k);
+    }
+    std::sort(top.begin(), top.end(),
+              [](const auto& a, const auto& b) { return a.first > b.first; });
+    std::string line;
+    for (size_t i = 0; i < top.size() && i < 10; ++i) {
+        const auto& k = top[i].second;
+        line +=
+            fmt::format(" | {}x {:x} {}x{} {}->{} acc {:x}->{:x}", top[i].first, k.addr, k.w, k.h,
+                        vk::to_string(k.from), vk::to_string(k.to), k.from_access, k.to_access);
+    }
+    LOG_INFO(Render_Vulkan, "D1 image transitions in 5 s:{}", line);
+    counts.clear();
 }
 
 void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
@@ -211,9 +295,18 @@ void Runtime::UploadImage(VideoCore::Image* dst, const VideoCore::Buffer* src,
         FlushBarriers();
     }
 
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.copyBufferToImage(src->Handle(), dst->GetImage(), vk::ImageLayout::eTransferDstOptimal,
-                             upload_copies);
+    if (D1DeferTransfers()) {
+        D1Cmd{scheduler}.Run(
+            [src_buf = src->Handle(), image = dst->GetImage(),
+             list = std::vector<vk::BufferImageCopy>(upload_copies.begin(), upload_copies.end())](
+                vk::CommandBuffer c) {
+                c.copyBufferToImage(src_buf, image, vk::ImageLayout::eTransferDstOptimal, list);
+            });
+    } else {
+        const auto cmdbuf = scheduler.CommandBuffer();
+        cmdbuf.copyBufferToImage(src->Handle(), dst->GetImage(),
+                                 vk::ImageLayout::eTransferDstOptimal, upload_copies);
+    }
 
     for (const auto& copy : upload_copies) {
         const auto copy_size = BufferImageCopySize(copy, dst->info.pixel_format);
@@ -341,9 +434,19 @@ void Runtime::CopyImage(VideoCore::Image* src, VideoCore::Image* dst) {
         FlushBarriers();
     }
 
-    auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
-                     vk::ImageLayout::eTransferDstOptimal, regions);
+    if (D1DeferTransfers()) {
+        // (an image the copy reads is destroyed only after the GPU has run its submit)
+        D1Cmd{scheduler}.Run([src_image = src->GetImage(), dst_image = dst->GetImage(),
+                              list = std::vector<vk::ImageCopy>(regions.begin(), regions.end())](
+                                 vk::CommandBuffer c) {
+            c.copyImage(src_image, vk::ImageLayout::eTransferSrcOptimal, dst_image,
+                        vk::ImageLayout::eTransferDstOptimal, list);
+        });
+    } else {
+        auto cmdbuf = scheduler.CommandBuffer();
+        cmdbuf.copyImage(src->GetImage(), vk::ImageLayout::eTransferSrcOptimal, dst->GetImage(),
+                         vk::ImageLayout::eTransferDstOptimal, regions);
+    }
 
     dst->flags |= (src->flags & VideoCore::ImageFlagBits::GpuModified);
     dst->flags &= ~VideoCore::ImageFlagBits::Dirty;
@@ -761,6 +864,7 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
 
     if (src_access & WRITE_MASK) {
         resource->write_ranges.Add(range);
+        ++d1_buffer_writes; // D1_GEOMETRY_MEMO
     }
     if (src_access & READ_MASK) {
         resource->read_ranges.Add(range);
@@ -787,8 +891,8 @@ void Runtime::FlushBarriers() {
     }
 
     scheduler.EndRendering();
-    const auto cmdbuf = scheduler.CommandBuffer();
-    cmdbuf.pipelineBarrier2(dep_info);
+    // D1_GPU_THREADS: inside a draw the recording thread records the barrier.
+    D1Cmd{scheduler}.pipelineBarrier2(dep_info);
 
     memory_barrier.srcStageMask = vk::PipelineStageFlagBits2::eNone;
     memory_barrier.srcAccessMask = vk::AccessFlagBits2::eNone;

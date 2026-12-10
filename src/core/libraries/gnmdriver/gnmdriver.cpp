@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cstdlib>
+#include <string_view>
+#include "common/d1_trace.h"
 #include "gnm_error.h"
 #include "gnmdriver.h"
 
@@ -86,6 +89,7 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
 
 static void WaitGpuIdle() {
     HLE_TRACE;
+    D1Trace::Scope d1_trace{"gnm_wait_idle"};
     std::unique_lock lock{m_wait_idle};
     cv_lock.wait(lock, [] { return submission_lock == 0; });
 }
@@ -2375,6 +2379,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffers(u32 count, u32* dcb_gpu_addrs
 s32 PS4_SYSV_ABI sceGnmSubmitAndFlipCommandBuffersForWorkload(
     u32 workload, u32 count, u32* dcb_gpu_addrs[], u32* dcb_sizes_in_bytes, u32* ccb_gpu_addrs[],
     u32* ccb_sizes_in_bytes, u32 vo_handle, u32 buf_idx, u32 flip_mode, s64 flip_arg) {
+    D1Trace::Scope d1_trace{"gnm_submit_flip"};
     LOG_DEBUG(Lib_GnmDriver, "called [buf = {}]", buf_idx);
 
     if (count != 0) {
@@ -2432,6 +2437,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffersForWorkload(u32 workload, u32 count,
                                                        u32* ccb_sizes_in_bytes) {
     HLE_TRACE;
     LOG_DEBUG(Lib_GnmDriver, "called");
+    D1Trace::Scope d1_trace{"gnm_submit", count};
 
     if (!dcb_gpu_addrs || !dcb_sizes_in_bytes) {
         LOG_ERROR(Lib_GnmDriver, "dcbGpuAddrs and dcbSizesInBytes must not be NULL");
@@ -2469,12 +2475,27 @@ s32 PS4_SYSV_ABI sceGnmSubmitCommandBuffers(u32 count, const u32* dcb_gpu_addrs[
                                                  ccb_gpu_addrs, ccb_sizes_in_bytes);
 }
 
+// D1: D1_SUBMIT_RUN_AHEAD=1 - sceGnmSubmitDone no longer blocks the next frame's submits until
+// the command processor has run everything submitted so far. Destiny submits from its job threads
+// under a mutex, so that wait stalled them all while the previous frame was still being drawn: the
+// game and the GPU took turns (the Tower ran at ~20% GPU and ~25% CPU). The game waits for the
+// GPU itself through its end-of-pipe labels, as on the console, where submitDone does not stall
+// submits. Not with copied command buffers: their ring is reset here.
+static bool D1SubmitRunAhead() {
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_SUBMIT_RUN_AHEAD");
+        return v && std::string_view{v} == "1" && !EmulatorSettings.IsCopyGpuBuffers();
+    }();
+    return enabled;
+}
+
 s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     HLE_TRACE;
+    D1Trace::Scope d1_trace{"gnm_submit_done"};
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
-    if (!liverpool->IsGpuIdle()) {
+    if (!liverpool->IsGpuIdle() && !D1SubmitRunAhead()) {
         submission_lock = true;
     }
     liverpool->SubmitDone();

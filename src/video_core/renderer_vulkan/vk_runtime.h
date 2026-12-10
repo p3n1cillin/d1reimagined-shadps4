@@ -82,7 +82,14 @@ public:
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access = false);
 
+    /// D1_GEOMETRY_MEMO: counts the write accesses noted for any buffer.
+    u64 D1BufferWrites() const {
+        return d1_buffer_writes;
+    }
+    u64 d1_buffer_writes = 0;
+
     void FlushBarriers();
+    void D1NoteTransitions(const VideoCore::Image* image, size_t first);
 
 private:
     void MakeCurrent(const VideoCore::Buffer* handle);

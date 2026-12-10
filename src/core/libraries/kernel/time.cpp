@@ -5,6 +5,7 @@
 #include <thread>
 
 #include "common/assert.h"
+#include "common/d1_trace.h"
 #include "common/native_clock.h"
 #include "common/thread.h"
 #include "common/uint128.h"
@@ -83,6 +84,7 @@ u64 PS4_SYSV_ABI sceKernelReadTsc() {
 
 static s32 posix_nanosleep_impl(const OrbisKernelTimespec* rqtp, OrbisKernelTimespec* rmtp,
                                 const bool interruptible) {
+    D1Trace::Scope d1_trace{"sleep", rqtp ? u64(rqtp->tv_sec) * 1'000'000'000 + rqtp->tv_nsec : 0};
     if (!rqtp || rqtp->tv_sec < 0 || rqtp->tv_nsec < 0 || rqtp->tv_nsec >= 1'000'000'000) {
         SetPosixErrno(EINVAL);
         return -1;

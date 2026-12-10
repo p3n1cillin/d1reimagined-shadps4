@@ -13,10 +13,15 @@
 //   query the GPU's timeline when nothing is waiting on it.
 // - D1_DRAW_STATS=1: once a second, logs draws, dispatches, submits, guest command buffers, the
 //   CPU time per draw in each phase, the share of the GPU thread spent in draws and how many binds
-//   the filters skipped.
+//   the filters skipped. D1_DRAW_STATS=2 also logs the time per draw of each step (render targets,
+//   user data, buffers, texture lookup and binding, samplers, the render pass, vertex and index
+//   buffers, barriers, descriptors, dynamic state, the draw, the reset) and how many buffers,
+//   textures and samplers a draw binds.
 //   It also logs "D1 frame split" (where the GPU command thread's wall time goes), "D1 draw
 //   phases" (the resources and record phases split further), "D1 guest faults" (InvalidateMemory)
 //   and, every 5 s, "D1 threads" (CPU use of each process thread).
+// - D1_TEX_MEMO=1: the colour and depth target lookups remember what each guest descriptor
+//   resolved to, until the texture cache adds or removes an image (GenerationMemo below).
 // - D1_GPU_WAIT_YIELD=1 (default off): a guest wait that has spun 256 times without being
 //   satisfied gives the rest of its time slice to other threads on each further spin.
 //
@@ -31,7 +36,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <span>
+#include <type_traits>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__)
+#include <x86intrin.h>
+#endif
 
 namespace Vulkan::D1DrawPerf {
 
@@ -48,9 +60,22 @@ inline bool FastEnabled() {
     return on;
 }
 
-/// D1_DRAW_STATS=1 logs the draw path's cost once a second.
+/// D1_DRAW_STATS=1 (or 2) logs the draw path's cost once a second.
 inline bool StatsEnabled() {
-    static const bool on = Detail::EnvIs("D1_DRAW_STATS", '1', false);
+    static const bool on =
+        Detail::EnvIs("D1_DRAW_STATS", '1', false) || Detail::EnvIs("D1_DRAW_STATS", '2', false);
+    return on;
+}
+
+/// D1_DRAW_STATS=2 also times each step of a draw.
+inline bool StepStatsEnabled() {
+    static const bool on = Detail::EnvIs("D1_DRAW_STATS", '2', false);
+    return on;
+}
+
+/// D1_TEX_MEMO=1 remembers render target lookups.
+inline bool TexMemoEnabled() {
+    static const bool on = Detail::EnvIs("D1_TEX_MEMO", '1', false);
     return on;
 }
 
@@ -152,7 +177,47 @@ enum class Counter : std::uint32_t {
     GuestCommandBuffers,
     WaitSpins,
     WaitYields,
+    BuffersBound,
+    BufferBytesBound,
+    TexturesBound,
+    SamplersBound,
+    TexMemoLookups,
+    TexMemoHits,
+    TargetMemoLookups,
+    TargetMemoHits,
+    RecorderWaits, ///< D1_GPU_THREADS: direct recording had to wait for the recording thread
+    GpuIdleNs,     ///< D1_DRAW_STATS=2: the command processor waiting for work (no submits)
+    SubmitNs,  ///< D1_DRAW_STATS=2: queue submits on the command processor, recorder sync included
+    SlowCalls, ///< D1_DRAW_STATS=2: calls over 2 ms
     Count,
+};
+
+/// The steps of a draw, timed with D1_DRAW_STATS=2. Each Mark() charges the time since the last
+/// mark to its step.
+enum class Step : std::uint32_t {
+    Pipeline,       ///< pending ops, the draw filter, the pipeline lookup
+    RenderTargets,  ///< PrepareRenderState: the colour and depth target lookups
+    UserData,       ///< the compute shortcuts and MakeUserData
+    Buffers,        ///< BindBuffers
+    TextureLookup,  ///< BindTextures, first pass: T# to image (ImageDesc, FindImage)
+    TextureBind,    ///< BindTextures, second pass: view lookup, upload check, layout transition
+    Samplers,       ///< samplers
+    BeginRendering, ///< attachments: views, metadata, transitions
+    VertexBuffers,  ///< BindVertexBuffers
+    IndexBuffer,    ///< BindIndexBuffer
+    Barriers,       ///< FlushBarriers
+    Descriptors,    ///< push constants and the descriptor set
+    DynamicState,   ///< UpdateDynamicState
+    BeginPass,      ///< scheduler.BeginRendering
+    DrawCommand,    ///< pipeline bind and the draw itself
+    Reset,          ///< ResetBindings
+    Count,
+};
+
+inline constexpr std::array<const char*, static_cast<std::size_t>(Step::Count)> StepNames{
+    "pipeline", "targets",         "user data", "buffers", "tex lookup", "tex bind",
+    "samplers", "begin rendering", "vertex",    "index",   "barriers",   "descriptors",
+    "dynamic",  "begin pass",      "draw",      "reset",
 };
 
 struct Window {
@@ -161,6 +226,7 @@ struct Window {
     std::atomic<std::uint64_t> total_ns{};
     std::atomic<std::uint64_t> max_ns{};
     std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Counter::Count)> counters{};
+    std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(Step::Count)> step_ticks{};
 
     void Add(Counter c, std::uint64_t n = 1) {
         counters[static_cast<std::size_t>(c)].fetch_add(n, std::memory_order_relaxed);
@@ -257,6 +323,104 @@ private:
 
 /// The process-wide window (d1_draw_perf.cpp).
 Window& Stats();
+
+/// D1_GPU_PROFILE=1: samples the calling thread's stacks into d1_profile_<name>.txt.
+void StartThreadProfiler(const char* name);
+
+/// D1_DRAW_STATS=2: logs the steps of a call that took over 2 ms (a visible hitch), at most a few
+/// a second (d1_draw_perf.cpp).
+void LogSlowCall(std::uint64_t total_ns, const std::uint64_t* step_ticks, std::size_t count);
+
+/// Time stamp counter reads for the step timers (a few ns each, against ~20 ns for the steady
+/// clock on Windows); MaybeLog converts ticks to time against the steady clock.
+inline std::uint64_t Ticks() {
+#if defined(_MSC_VER) || defined(__x86_64__)
+    return __rdtsc();
+#else
+    return static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+#endif
+}
+
+/// The step timer of the draw in progress (draws run on the GPU command processor thread).
+struct StepState {
+    std::array<std::uint64_t, static_cast<std::size_t>(Step::Count)> ticks{};
+    std::uint64_t last = 0;
+};
+inline thread_local StepState t_steps;
+/// True on the GPU command processor thread (set by Liverpool::Process).
+inline thread_local bool t_gpu_thread = false;
+
+/// D1_DRAW_STATS=2: charges the time since the last mark to `step`.
+inline void Mark(Step step) {
+    if (StepStatsEnabled()) {
+        const std::uint64_t now = Ticks();
+        t_steps.ticks[static_cast<std::size_t>(step)] += now - t_steps.last;
+        t_steps.last = now;
+    }
+}
+
+/// The key of one texture or render target lookup: the guest descriptor's words and the
+/// properties that shape the ImageDesc built from it. Equal keys build equal ImageDescs, so with
+/// an unchanged texture cache they find the same image.
+template <std::size_t Words>
+struct MemoKey {
+    std::array<std::uint64_t, Words> words{};
+    std::uint32_t extra = 0;
+    bool operator==(const MemoKey&) const = default;
+
+    std::size_t Hash() const {
+        std::uint64_t h = (extra + 1) * 0x9E3779B97F4A7C15ull;
+        for (const std::uint64_t w : words) {
+            h = (h ^ w) * 0xFF51AFD7ED558CCDull;
+            h ^= h >> 32;
+        }
+        return static_cast<std::size_t>(h);
+    }
+};
+
+/// Packs trivially copyable values (register copies, descriptors) into a key, in order.
+template <std::size_t Words, typename... Ts>
+MemoKey<Words> MakeKey(std::uint32_t extra, const Ts&... values) {
+    static_assert((sizeof(Ts) + ... + 0) <= Words * 8, "the key is too small for its values");
+    static_assert((std::is_trivially_copyable_v<Ts> && ...));
+    MemoKey<Words> key{};
+    key.extra = extra;
+    auto* out = reinterpret_cast<unsigned char*>(key.words.data());
+    ((std::memcpy(out, &values, sizeof(Ts)), out += sizeof(Ts)), ...);
+    return key;
+}
+
+/// A direct-mapped memo of lookups, valid for one generation of the texture cache. The cache
+/// bumps its generation whenever it registers or unregisters an image, so a remembered image id
+/// names a live image, among the same candidates as when it was found.
+template <typename Key, typename Value, std::size_t N>
+class GenerationMemo {
+    static_assert((N & (N - 1)) == 0, "N must be a power of two");
+
+public:
+    /// The remembered value for `key` in generation `gen`, or null.
+    const Value* Find(const Key& key, std::uint64_t gen) const {
+        const Entry& e = entries[key.Hash() & (N - 1)];
+        return (e.valid && e.gen == gen && e.key == key) ? &e.value : nullptr;
+    }
+
+    void Store(const Key& key, std::uint64_t gen, const Value& value) {
+        Entry& e = entries[key.Hash() & (N - 1)];
+        e.key = key;
+        e.gen = gen;
+        e.value = value;
+        e.valid = true;
+    }
+
+private:
+    struct Entry {
+        Key key{};
+        std::uint64_t gen = 0;
+        Value value{};
+        bool valid = false;
+    };
+    std::array<Entry, N> entries{};
+};
 
 /// Logs and restarts the window once a second has passed. Cheap to call after every draw.
 void MaybeLog();
@@ -545,10 +709,13 @@ public:
     explicit CallTimer(Kind kind_) : kind{kind_}, on{StatsEnabled()}, scope{SplitCat::Draw} {
         if (on) {
             start = last = Clock::now();
-            auto& t = Detail::tl_sub;
-            t.active = true;
-            t.last = start;
-            t.ns.fill(0);
+            //   the filters skipped.
+            //   It also logs "D1 frame split" (where the GPU command thread's wall time goes), "D1
+            //   draw phases" (the resources and record phases split further), "D1 guest faults"
+            //   (InvalidateMemory) and, every 5 s, "D1 threads" (CPU use of each process thread).
+            if (StepStatsEnabled()) {
+                t_steps.last = Ticks();
+            }
         }
     }
 
@@ -570,7 +737,17 @@ public:
         if (on) {
             const auto now = Clock::now();
             phases[static_cast<std::size_t>(Phase::Record)] += Nanoseconds(now - last);
-            Stats().AddCall(kind, phases, Nanoseconds(now - start));
+            auto& w = Stats();
+            if (StepStatsEnabled()) {
+                LogIfSlow(Nanoseconds(now - start));
+                for (std::size_t i = 0; i < t_steps.ticks.size(); ++i) {
+                    if (t_steps.ticks[i]) {
+                        w.step_ticks[i].fetch_add(t_steps.ticks[i], std::memory_order_relaxed);
+                        t_steps.ticks[i] = 0;
+                    }
+                }
+            }
+            w.AddCall(kind, phases, Nanoseconds(now - start));
             SubMark(Sub::Draw);
             auto& t = Detail::tl_sub;
             t.active = false;
@@ -585,6 +762,8 @@ public:
             MaybeLog();
         }
     }
+
+    static void LogIfSlow(std::uint64_t total_ns);
 
     CallTimer(const CallTimer&) = delete;
     CallTimer& operator=(const CallTimer&) = delete;
@@ -602,5 +781,11 @@ private:
     Clock::time_point start{}, last{};
     std::array<std::uint64_t, 3> phases{};
 };
+
+inline void CallTimer::LogIfSlow(std::uint64_t total_ns) {
+    if (total_ns > 2'000'000) {
+        LogSlowCall(total_ns, t_steps.ticks.data(), t_steps.ticks.size());
+    }
+}
 
 } // namespace Vulkan::D1DrawPerf

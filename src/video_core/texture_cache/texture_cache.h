@@ -142,7 +142,19 @@ public:
     void ProcessDownloadImages();
 
     /// Retrieves the image handle of the image with the provided attributes.
-    [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false);
+    /// D1_TEX_MEMO: *d1_perfect says whether the image matched the request exactly (no overlap
+    /// resolution, no new image), the one kind of lookup a memo may repeat.
+    [[nodiscard]] ImageId FindImage(ImageDesc& desc, bool exact_fmt = false,
+                                    bool* d1_perfect = nullptr);
+
+    /// D1_TEX_MEMO: changes whenever an image is registered or unregistered. A lookup made in one
+    /// generation finds the same image again for as long as the generation holds.
+    [[nodiscard]] u64 D1Generation() const noexcept {
+        return d1_generation.load(std::memory_order_acquire);
+    }
+
+    /// D1_TEX_MEMO: what FindImage does to the image it returns, for a remembered lookup.
+    void D1MarkFound(ImageId image_id);
 
     /// Retrieves image whose address matches provided
     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
@@ -178,7 +190,10 @@ public:
                                               ImageId cache_img_id);
 
     /// Creates a new image with provided image info and copies subresources from image_id
-    [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id);
+    /// D1: d1_from_copy - the old image's layers are copied and the new ones rendered (the
+    /// colour-grading LUT's grow chain), so the new image is not uploaded from guest memory first.
+    [[nodiscard]] ImageId ExpandImage(const ImageInfo& info, ImageId image_id,
+                                      bool d1_from_copy = false);
 
     /// Reuploads image contents.
     void RefreshImage(Image& image);
@@ -435,6 +450,7 @@ private:
     const bool readback_linear_images;
     std::mutex download_images_mutex;
     absl::flat_hash_map<VAddr, MetaDataInfo> surface_metas;
+    std::atomic<u64> d1_generation{1}; ///< D1_TEX_MEMO, see D1Generation()
 };
 DECLARE_ENUM_FLAG_OPERATORS(TextureCache::DownloadMemoryFlags)
 

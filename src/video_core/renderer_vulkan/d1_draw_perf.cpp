@@ -1,11 +1,131 @@
 // SPDX-FileCopyrightText: Copyright 2026 D1 Reimagined contributors
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+#include <string>
+#include <thread>
+#include <vector>
+#include <fmt/format.h>
 #include "common/logging/log.h"
 #include "core/d1_thread_cpu.h"
 #include "video_core/renderer_vulkan/d1_draw_perf.h"
+#ifdef _WIN32
+#include <cstdio>
+#include <unordered_map>
+#include <windows.h>
+#endif
 
 namespace Vulkan::D1DrawPerf {
+
+#ifdef _WIN32
+// D1_GPU_PROFILE=1: samples the calling thread's call stack ~1000 times a second and writes the
+// functions it was in, leaf and inclusive, as offsets into the executable (match them against the
+// linker map) to %APPDATA%/shadPS4/log/d1_gpu_profile.txt every 10 s, cumulative.
+void StartThreadProfiler(const char* name) {
+    static const bool on = Detail::EnvIs("D1_GPU_PROFILE", '1', false);
+    if (!on) {
+        return;
+    }
+    HANDLE target =
+        OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE,
+                   GetCurrentThreadId());
+    if (!target) {
+        return;
+    }
+    std::string label = name;
+    std::thread([target, label] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        const auto image = reinterpret_cast<std::uint64_t>(GetModuleHandleW(nullptr));
+        std::unordered_map<std::uint64_t, std::uint64_t> leaf, inclusive, external;
+        // Samples in other modules (driver, system, C runtime) go to their first caller in ours.
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(image + dos->e_lfanew);
+        const std::uint64_t image_end = image + nt->OptionalHeader.SizeOfImage;
+        std::uint64_t samples = 0;
+        auto last_dump = std::chrono::steady_clock::now();
+        constexpr int MaxFrames = 24;
+        while (true) {
+            Sleep(1);
+            std::uint64_t frames[MaxFrames];
+            int n = 0;
+            if (SuspendThread(target) == static_cast<DWORD>(-1)) {
+                return;
+            }
+            CONTEXT ctx{};
+            ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+            if (GetThreadContext(target, &ctx)) {
+                // Walk with the unwind tables while the thread is stopped (its stack may change).
+                while (n < MaxFrames && ctx.Rip) {
+                    DWORD64 base = 0;
+                    auto* fn = RtlLookupFunctionEntry(ctx.Rip, &base, nullptr);
+                    frames[n++] = fn ? base + fn->BeginAddress : ctx.Rip;
+                    if (!fn) {
+                        break; // leaf without unwind data (or foreign code): stop here
+                    }
+                    void* handler_data = nullptr;
+                    DWORD64 establisher = 0;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, fn, &ctx, &handler_data,
+                                     &establisher, nullptr);
+                }
+            }
+            ResumeThread(target);
+            if (n == 0) {
+                continue;
+            }
+            ++samples;
+            ++leaf[frames[0] - image];
+            if (frames[0] < image || frames[0] >= image_end) {
+                for (int i = 1; i < n; ++i) {
+                    if (frames[i] >= image && frames[i] < image_end) {
+                        ++external[frames[i] - image];
+                        break;
+                    }
+                }
+            }
+            for (int i = 0; i < n; ++i) {
+                bool seen = false;
+                for (int j = 0; j < i; ++j) {
+                    seen |= frames[j] == frames[i];
+                }
+                if (!seen) {
+                    ++inclusive[frames[i] - image];
+                }
+            }
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_dump < std::chrono::seconds(10)) {
+                continue;
+            }
+            last_dump = now;
+            const char* appdata = std::getenv("APPDATA");
+            if (!appdata) {
+                continue;
+            }
+            const std::string path =
+                std::string{appdata} + "/shadPS4/log/d1_profile_" + label + ".txt";
+            if (FILE* f = std::fopen(path.c_str(), "w")) {
+                std::fprintf(f, "samples %llu\n", static_cast<unsigned long long>(samples));
+                for (const auto* table : {&leaf, &inclusive, &external}) {
+                    std::fprintf(f, table == &leaf        ? "leaf\n"
+                                    : table == &inclusive ? "inclusive\n"
+                                                          : "external\n");
+                    std::vector<std::pair<std::uint64_t, std::uint64_t>> rows(table->begin(),
+                                                                              table->end());
+                    std::sort(rows.begin(), rows.end(),
+                              [](const auto& a, const auto& b) { return a.second > b.second; });
+                    for (std::size_t i = 0; i < rows.size() && i < 120; ++i) {
+                        std::fprintf(f, "%llu %llx\n",
+                                     static_cast<unsigned long long>(rows[i].second),
+                                     static_cast<unsigned long long>(rows[i].first));
+                    }
+                }
+                std::fclose(f);
+            }
+        }
+    }).detach();
+}
+#else
+void StartThreadProfiler(const char*) {}
+#endif
 
 Window& Stats() {
     static Window window;
@@ -24,6 +144,70 @@ static void Reset(Window& w) {
     for (auto& c : w.counters) {
         c.store(0, std::memory_order_relaxed);
     }
+    for (auto& t : w.step_ticks) {
+        t.store(0, std::memory_order_relaxed);
+    }
+}
+
+/// D1_DRAW_STATS=2: the time per call of each step, and what a draw binds.
+void LogSlowCall(std::uint64_t total_ns, const std::uint64_t* step_ticks, std::size_t count) {
+    Stats().Add(Counter::SlowCalls);
+    static std::atomic<std::int64_t> window{0};
+    static std::atomic<std::uint32_t> logged{0};
+    const std::int64_t second = std::chrono::duration_cast<std::chrono::seconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch())
+                                    .count();
+    if (window.exchange(second) != second) {
+        logged = 0;
+    }
+    if (logged++ >= 4) {
+        return;
+    }
+    // Steps in ticks; their share of the call's ticks gives each one's time.
+    std::uint64_t sum = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        sum += step_ticks[i];
+    }
+    std::string steps;
+    for (std::size_t i = 0; i < count && sum; ++i) {
+        const double us = static_cast<double>(total_ns) / 1000.0 *
+                          static_cast<double>(step_ticks[i]) / static_cast<double>(sum);
+        if (us >= 100.0) {
+            steps += fmt::format("{}{} {:.0f}", steps.empty() ? "" : ", ", StepNames[i], us);
+        }
+    }
+    LOG_INFO(Lib_VideoOut, "D1 slow draw: {:.1f} ms ({})", static_cast<double>(total_ns) / 1e6,
+             steps);
+}
+
+static void LogSteps(const Window& w, std::uint64_t ticks, double seconds, std::uint64_t calls) {
+    if (calls == 0 || ticks == 0) {
+        return;
+    }
+    const double ns_per_tick = seconds * 1e9 / static_cast<double>(ticks);
+    std::string steps;
+    for (std::size_t i = 0; i < StepNames.size(); ++i) {
+        const double us = static_cast<double>(w.step_ticks[i].load(std::memory_order_relaxed)) *
+                          ns_per_tick / 1000.0 / static_cast<double>(calls);
+        steps += fmt::format("{}{} {:.2f}", i ? ", " : "", StepNames[i], us);
+    }
+    const double per_call = 1.0 / static_cast<double>(calls);
+    LOG_INFO(Lib_VideoOut,
+             "D1 draw steps (us a call): {}; a call binds {:.1f} buffers ({:.0f} bytes), {:.1f} "
+             "textures, {:.1f} samplers; texture memo {:.0f}% of {:.1f}, target memo {:.0f}% of "
+             "{:.1f}; recorder waits {:.0f}/s; GPU thread idle {:.0f}%, submitting {:.0f}%; "
+             "{:.0f} calls over 2 ms",
+             steps, w.Get(Counter::BuffersBound) * per_call,
+             w.Get(Counter::BufferBytesBound) * per_call, w.Get(Counter::TexturesBound) * per_call,
+             w.Get(Counter::SamplersBound) * per_call,
+             Share(w.Get(Counter::TexMemoHits), w.Get(Counter::TexMemoLookups)) * 100,
+             w.Get(Counter::TexMemoLookups) * per_call,
+             Share(w.Get(Counter::TargetMemoHits), w.Get(Counter::TargetMemoLookups)) * 100,
+             w.Get(Counter::TargetMemoLookups) * per_call,
+             static_cast<double>(w.Get(Counter::RecorderWaits)) / seconds,
+             static_cast<double>(w.Get(Counter::GpuIdleNs)) / (seconds * 1e7),
+             static_cast<double>(w.Get(Counter::SubmitNs)) / (seconds * 1e7),
+             static_cast<double>(w.Get(Counter::SlowCalls)));
 }
 
 static std::uint64_t Take(std::atomic<std::uint64_t>& counter) {
@@ -130,17 +314,22 @@ static void LogDecomposition(double wall_ns) {
 
 void MaybeLog() {
     static std::atomic<std::int64_t> window_start{0};
+    static std::atomic<std::uint64_t> window_ticks{0};
     const std::int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                  std::chrono::steady_clock::now().time_since_epoch())
                                  .count();
     std::int64_t start = window_start.load(std::memory_order_relaxed);
     if (start == 0) {
-        window_start.compare_exchange_strong(start, now);
+        if (window_start.compare_exchange_strong(start, now)) {
+            window_ticks.store(Ticks(), std::memory_order_relaxed);
+        }
         return;
     }
     if (now - start < 1'000'000'000 || !window_start.compare_exchange_strong(start, now)) {
         return;
     }
+    const std::uint64_t ticks_now = Ticks();
+    const std::uint64_t ticks = ticks_now - window_ticks.exchange(ticks_now);
     auto& w = Stats();
     const Summary s = Summarize(w, static_cast<double>(now - start) / 1e9);
     const double per_s = 1.0 / s.seconds;
@@ -158,6 +347,9 @@ void MaybeLog() {
              s.skipped_vertex_input * 100, s.skipped_vertex_buffers * 100,
              s.skipped_index_buffer * 100, s.memo_hits * 100, w.Get(Counter::WaitSpins) * per_s,
              w.Get(Counter::WaitYields) * per_s);
+    if (StepStatsEnabled()) {
+        LogSteps(w, ticks, s.seconds, s.draws + s.dispatches);
+    }
     Reset(w);
     LogDecomposition(static_cast<double>(now - start));
     Core::D1ThreadCpu::MaybeLog();

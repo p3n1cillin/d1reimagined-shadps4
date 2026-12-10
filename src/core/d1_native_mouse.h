@@ -33,4 +33,8 @@ struct LookSettings {
 LookSettings GetLookSettings();
 void SetLookSettings(const LookSettings& settings);
 
+/// D1: true while the game draws its own menu cursor at the host pointer (D1_MOUSE_CURSOR_ABS).
+/// The window hides the host pointer then, so only one cursor shows.
+bool HidesHostPointer();
+
 } // namespace Core::D1NativeMouse

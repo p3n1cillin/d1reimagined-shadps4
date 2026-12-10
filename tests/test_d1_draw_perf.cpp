@@ -14,6 +14,7 @@
 #include <string_view>
 #include <vector>
 #include "video_core/renderer_vulkan/d1_draw_perf.h"
+#include "video_core/renderer_vulkan/d1_recorder.h"
 
 #define XXH_INLINE_ALL
 #include <tsl/robin_map.h>
@@ -172,7 +173,88 @@ static void Bench() {
     std::printf("stats counter                 %6.2f ns\n", count_ns);
 }
 
+static void TestGenerationMemo() {
+    struct Desc {
+        std::uint32_t a;
+        std::uint32_t b; // no padding: the key copies every byte
+    };
+    const Desc d1{1, 2};
+    const auto k1 = MakeKey<4>(7, d1);
+    assert(k1 == MakeKey<4>(7, d1));
+    assert(!(k1 == MakeKey<4>(8, d1)));         // the extra bits are part of the key
+    assert(!(k1 == MakeKey<4>(7, Desc{1, 3}))); // and every byte of the values
+
+    GenerationMemo<MemoKey<4>, int, 8> memo;
+    assert(!memo.Find(k1, 1));
+    memo.Store(k1, 1, 42);
+    assert(memo.Find(k1, 1) && *memo.Find(k1, 1) == 42);
+    assert(!memo.Find(k1, 2)); // a new texture cache generation forgets everything
+    assert(!memo.Find(MakeKey<4>(9, d1), 1));
+    memo.Store(k1, 2, 43);
+    assert(*memo.Find(k1, 2) == 43);
+    assert(!memo.Find(k1, 1));
+}
+
+// D1_GPU_THREADS: commands of varying sizes run once each, in order, across many wraps of a
+// small ring, on a real consumer thread; Sync returns only when all have run.
+static void TestRecorder() {
+    using Vulkan::D1Rec::Recorder;
+    struct Log {
+        std::vector<std::uint32_t> seen;
+        std::uint64_t sum = 0;
+    };
+    for (const bool threaded : {false, true}) {
+        Recorder rec{4096};
+        Log log;
+        if (threaded) {
+            rec.Start([] {});
+        } else {
+            rec.StartInline();
+        }
+        std::uint32_t next = 0;
+        for (std::uint32_t round = 0; round < 2000; ++round) {
+            const std::size_t extra = (round * 37) % 200; // payloads of 0..199 extra bytes
+            struct Cmd {
+                Log* log;
+                std::uint32_t id;
+                std::uint32_t extra;
+                void operator()() {
+                    log->seen.push_back(id);
+                }
+            };
+            void* p = rec.Alloc(sizeof(Cmd) + extra, [](void* raw) {
+                auto* c = static_cast<Cmd*>(raw);
+                const auto* bytes = static_cast<const std::uint8_t*>(raw) + sizeof(Cmd);
+                for (std::uint32_t i = 0; i < c->extra; ++i) {
+                    assert(bytes[i] == static_cast<std::uint8_t>(c->id + i));
+                }
+                (*c)();
+            });
+            new (p) Cmd{&log, next, static_cast<std::uint32_t>(extra)};
+            auto* bytes = static_cast<std::uint8_t*>(p) + sizeof(Cmd);
+            for (std::uint32_t i = 0; i < extra; ++i) {
+                bytes[i] = static_cast<std::uint8_t>(next + i);
+            }
+            ++next;
+            rec.Publish();
+            if (round % 97 == 0) {
+                rec.Sync();
+                assert(log.seen.size() == next); // everything queued so far has run
+            }
+        }
+        rec.Sync();
+        assert(rec.Idle());
+        assert(log.seen.size() == next);
+        for (std::uint32_t i = 0; i < next; ++i) {
+            assert(log.seen[i] == i);
+        }
+        rec.Stop();
+    }
+}
+
 int main(int argc, char** argv) {
+    TestRecorder();
+    TestGenerationMemo();
     TestLastValue();
     TestLastList();
     TestSummary();

@@ -4,6 +4,7 @@
 // Based on imgui_impl_sdl3.cpp from Dear ImGui repository
 
 #include <imgui.h>
+#include "core/d1_native_mouse.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/memory/kernel.h"
@@ -658,8 +659,10 @@ static void UpdateMouseCursor() {
 
     s16 cursorState = EmulatorSettings.GetCursorState();
     ImGuiMouseCursor imgui_cursor = ImGui::GetMouseCursor();
+    // D1: the game's own menu cursor sits at the host pointer (D1_MOUSE_CURSOR_ABS): hide the
+    // host pointer so only one cursor shows.
     if (io.MouseDrawCursor || imgui_cursor == ImGuiMouseCursor_None ||
-        cursorState == HideCursorState::Always) {
+        cursorState == HideCursorState::Always || Core::D1NativeMouse::HidesHostPointer()) {
         // Hide OS mouse cursor if imgui is drawing it or if it wants no cursor
         SDL_HideCursor();
 

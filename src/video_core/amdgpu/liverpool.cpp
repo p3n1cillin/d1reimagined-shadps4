@@ -10,6 +10,7 @@
 #include <boost/preprocessor/stringize.hpp>
 
 #include "common/assert.h"
+#include "common/d1_trace.h"
 #include "common/debug.h"
 #include "common/polyfill_thread.h"
 #include "common/scope_exit.h"
@@ -24,6 +25,7 @@
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/renderdoc.h"
 #include "video_core/renderer_vulkan/d1_draw_perf.h"
+#include "video_core/renderer_vulkan/d1_undo.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 
 namespace AmdGpu {
@@ -151,6 +153,18 @@ void Liverpool::Process(std::stop_token stoken) {
     Common::SetCurrentThreadName("shadPS4:GpuCommandProcessor");
     gpu_id = std::this_thread::get_id();
     Vulkan::D1DrawPerf::MarkGpuThread();
+    Vulkan::D1DrawPerf::t_gpu_thread = true;        // D1_DRAW_STATS=2
+    Vulkan::D1DrawPerf::StartThreadProfiler("gpu"); // D1_GPU_PROFILE=1
+    D1Trace::Start();                               // D1_FRAME_TRACE=1
+    if (const char* v = std::getenv("D1_GPU_SPLIT"); v && v[0] == '1') {
+        D1StartExec();
+    }
+    // D1_GPU_PRIORITY=1: in Destiny's heavy scenes this thread is the frame rate's limit (busy ~90%
+    // translating draws) while the game runs a thread per core; at the highest priority the game's
+    // threads don't preempt it.
+    if (const char* d1_prio = std::getenv("D1_GPU_PRIORITY"); d1_prio && d1_prio[0] == '1') {
+        Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
+    }
 #ifdef __linux__
     gpu_tid = gettid();
 #endif
@@ -158,9 +172,18 @@ void Liverpool::Process(std::stop_token stoken) {
     while (!stoken.stop_requested()) {
         const auto d1_idle = Vulkan::D1DrawPerf::IdleBegin();
         {
+            // D1_DRAW_STATS=2: how long the command processor waits for the game to submit.
+            const auto d1_idle_start = std::chrono::steady_clock::now();
+            D1Trace::Scope d1_trace{"cp_idle"};
             std::unique_lock lk{submit_mutex};
             Common::CondvarWait(submit_cv, lk, stoken,
                                 [this] { return num_commands || num_submits || submit_done; });
+            if (Vulkan::D1DrawPerf::StepStatsEnabled()) {
+                Vulkan::D1DrawPerf::Count(Vulkan::D1DrawPerf::Counter::GpuIdleNs,
+                                          std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - d1_idle_start)
+                                              .count());
+            }
         }
         Vulkan::D1DrawPerf::IdleEnd(d1_idle, num_submits + num_commands);
         if (stoken.stop_requested()) {
@@ -172,6 +195,9 @@ void Liverpool::Process(std::stop_token stoken) {
         curr_qid = -1;
 
         while ((num_submits || num_commands) && !stoken.stop_requested()) {
+            if (num_commands) {
+                D1DrainExec(); // D1_GPU_SPLIT: commands (flips) use the rasterizer here
+            }
             ProcessCommands();
             ProcessCeQueue();
 
@@ -204,6 +230,8 @@ void Liverpool::Process(std::stop_token stoken) {
             }
         }
 
+        D1DrainExec(); // D1_GPU_SPLIT: everything submitted has run before idle or submit
+
         if (submit_done) {
             VideoCore::EndCapture();
             if (rasterizer) {
@@ -214,6 +242,444 @@ void Liverpool::Process(std::stop_token stoken) {
         }
 
         Platform::IrqC::Instance()->Signal(Platform::InterruptId::GpuIdle);
+    }
+    D1StopExec();
+}
+
+// D1_RECORD_COPIES: packets after which the game may see GPU progress or find guest memory changed
+// (labels, fences, events, memory writes and copies, semaphores, dispatches). The recording thread
+// must have made every queued copy of guest data before one runs; the rest (register writes,
+// draws, index and instance state, control flow, CE/DE counters, waits) need not wait.
+static bool D1RecorderMustDrain(PM4ItOpcode opcode) {
+    switch (opcode) {
+    case PM4ItOpcode::Nop:
+    case PM4ItOpcode::SetBase:
+    case PM4ItOpcode::ClearState:
+    case PM4ItOpcode::IndexBufferSize:
+    case PM4ItOpcode::IndexType:
+    case PM4ItOpcode::IndexBase:
+    case PM4ItOpcode::NumInstances:
+    case PM4ItOpcode::SetConfigReg:
+    case PM4ItOpcode::SetContextReg:
+    case PM4ItOpcode::SetShReg:
+    case PM4ItOpcode::SetUconfigReg:
+    case PM4ItOpcode::SetQueueReg:
+    case PM4ItOpcode::ContextControl:
+    case PM4ItOpcode::DrawIndex2:
+    case PM4ItOpcode::DrawIndexOffset2:
+    case PM4ItOpcode::DrawIndexAuto:
+    case PM4ItOpcode::DrawIndirect:
+    case PM4ItOpcode::DrawIndexIndirect:
+    case PM4ItOpcode::DrawIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirectMulti:
+    case PM4ItOpcode::DrawIndexIndirectCountMulti:
+    case PM4ItOpcode::IndirectBuffer:
+    case PM4ItOpcode::IndirectBufferConst:
+    case PM4ItOpcode::WaitRegMem:
+    case PM4ItOpcode::WaitOnCeCounter:
+    case PM4ItOpcode::WaitOnDeCounterDiff:
+    case PM4ItOpcode::IncrementCeCounter:
+    case PM4ItOpcode::IncrementDeCounter:
+    case PM4ItOpcode::WriteConstRam:
+    case PM4ItOpcode::PfpSyncMe:
+    case PM4ItOpcode::SetPredication:
+    case PM4ItOpcode::CondExec:
+    case PM4ItOpcode::AcquireMem: // cache control, a no-op here
+    case PM4ItOpcode::Rewind:     // a wait
+        return false;
+    default:
+        return true;
+    }
+}
+
+void Liverpool::D1DrainRecorder(PM4ItOpcode opcode, const void* header) {
+    // EventWrite writes guest memory only for occlusion results (ZPASS_DONE); the rest are cache
+    // flushes and the stream-out flush, which change nothing the game can read.
+    if (opcode == PM4ItOpcode::EventWrite &&
+        reinterpret_cast<const PM4CmdEventWrite*>(header)->event_index.Value() !=
+            EventIndex::ZpassDone) {
+        return;
+    }
+    if (rasterizer && D1RecorderMustDrain(opcode)) {
+        rasterizer->D1SyncRecorder();
+    }
+}
+
+// D1_GPU_SPLIT: packets the decoder may run while the execution thread still has draws queued.
+// They neither use the rasterizer nor let the game see GPU progress or changed guest memory:
+// register writes (forwarded), the three direct draws (forwarded), index and instance state,
+// control flow, cache flushes and the waits (the game's CPU satisfies them, or labels the decoder
+// writes after a drain). Everything else drains the execution thread first.
+bool Liverpool::D1ExecMustDrain(PM4ItOpcode opcode, const void* header, bool queue_forwards) {
+    if (opcode == PM4ItOpcode::Nop) {
+        const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
+        if (nop->header.count.Value() == 0) {
+            return false;
+        }
+        switch (nop->data_block[0]) {
+        case PM4CmdNop::PayloadType::DebugMarkerPush:
+        case PM4CmdNop::PayloadType::DebugColorMarkerPush:
+        case PM4CmdNop::PayloadType::DebugMarkerPop:
+        case PM4CmdNop::PayloadType::DebugSetMarker:
+            return true; // the rasterizer's scope markers
+        case PM4CmdNop::PayloadType::PatchedFlip:
+            return !queue_forwards; // forwarded in order: its label comes from the EOP before it
+        default:
+            return false;
+        }
+    }
+    switch (opcode) {
+    case PM4ItOpcode::DumpConstRam:  // CE: run in order on the execution thread
+    case PM4ItOpcode::DmaData:       // graphics: run in order on the execution thread
+    case PM4ItOpcode::EventWriteEop: // graphics: the label after the draws before it
+    case PM4ItOpcode::WriteData:     // graphics: the same
+        return !queue_forwards;
+    case PM4ItOpcode::Nop:
+    case PM4ItOpcode::SetBase:
+    case PM4ItOpcode::IndexBufferSize:
+    case PM4ItOpcode::IndexType:
+    case PM4ItOpcode::IndexBase:
+    case PM4ItOpcode::NumInstances:
+    case PM4ItOpcode::SetConfigReg:
+    case PM4ItOpcode::SetContextReg:
+    case PM4ItOpcode::SetShReg:
+    case PM4ItOpcode::SetUconfigReg:
+    case PM4ItOpcode::SetQueueReg:
+    case PM4ItOpcode::ContextControl:
+    case PM4ItOpcode::DrawIndex2:
+    case PM4ItOpcode::DrawIndexOffset2:
+    case PM4ItOpcode::DrawIndexAuto:
+    case PM4ItOpcode::IndirectBuffer:
+    case PM4ItOpcode::IndirectBufferConst:
+    case PM4ItOpcode::WaitRegMem:
+    case PM4ItOpcode::WaitOnCeCounter:
+    case PM4ItOpcode::WaitOnDeCounterDiff:
+    case PM4ItOpcode::IncrementCeCounter:
+    case PM4ItOpcode::IncrementDeCounter:
+    case PM4ItOpcode::WriteConstRam:
+    case PM4ItOpcode::PfpSyncMe:
+    case PM4ItOpcode::CondExec:
+    case PM4ItOpcode::AcquireMem:
+    case PM4ItOpcode::Rewind:
+        return false;
+    case PM4ItOpcode::EventWrite:
+        return reinterpret_cast<const PM4CmdEventWrite*>(header)->event_index.Value() ==
+               EventIndex::ZpassDone;
+    default:
+        return true;
+    }
+}
+
+Vulkan::D1AheadDraw* Liverpool::D1LookAhead() {
+    // D1_PIPELINE_AHEAD (lookup thread): the draw's pipeline on the lookup thread's registers.
+    Vulkan::D1AheadDraw* ahead = nullptr;
+    {
+        std::scoped_lock lock{d1_ahead_pool_mutex};
+        if (!d1_ahead_pool.empty()) {
+            ahead = d1_ahead_pool.back();
+            d1_ahead_pool.pop_back();
+        }
+    }
+    if (!ahead) {
+        ahead = new Vulkan::D1AheadDraw{};
+    }
+    rasterizer->D1PrepareAheadInto(*d1_look_regs, *ahead);
+    return ahead;
+}
+
+void Liverpool::D1FreeAhead(Vulkan::D1AheadDraw* ahead) {
+    if (!ahead) {
+        return;
+    }
+    {
+        std::scoped_lock lock{d1_ahead_pool_mutex};
+        if (d1_ahead_pool.size() < 8192) {
+            d1_ahead_pool.push_back(ahead);
+            return;
+        }
+    }
+    delete ahead;
+}
+
+bool Liverpool::D1LabelPredict() {
+    // D1_LABEL_PREDICT=1 (with D1_GPU_SPLIT): a graphics WAIT_REG_MEM on a label that an
+    // end-of-pipe event already sent to the execution thread will write (with a value that
+    // passes the test) does not wait: everything after it runs on that thread after the event.
+    // Destiny waits on its own end-of-pipe labels ~180 times a frame; each wait let the execution
+    // thread run dry while the decoder waited for it (~70% of the decoder's time in the Tower).
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_LABEL_PREDICT");
+        return v && std::string_view{v} == "1";
+    }();
+    return enabled;
+}
+
+bool Liverpool::D1WaitSatisfiedAhead(const PM4CmdWaitRegMem* wait) {
+    if (!d1_exec || !D1LabelPredict() ||
+        wait->mem_space.Value() != PM4CmdWaitRegMem::MemSpace::Memory) {
+        return false;
+    }
+    const u64 done = d1_labels_done.load(std::memory_order_acquire);
+    while (!d1_pending_labels.empty() && d1_pending_labels.front().seq <= done) {
+        d1_pending_labels.pop_front();
+    }
+    const VAddr addr = VAddr(wait->Address<u32*>());
+    for (auto it = d1_pending_labels.rbegin(); it != d1_pending_labels.rend(); ++it) {
+        if (addr < it->addr || addr + 4 > it->addr + it->size) {
+            continue;
+        }
+        // The latest pending write to it decides (later writes overwrite earlier ones).
+        const u32 value = static_cast<u32>(it->value >> ((addr - it->addr) * 8));
+        const u32 v = value & wait->mask;
+        const u32 ref = wait->ref;
+        using F = PM4CmdWaitRegMem::Function;
+        switch (wait->function.Value()) {
+        case F::Always:
+            return true;
+        case F::LessThan:
+            return v < ref;
+        case F::LessThanEqual:
+            return v <= ref;
+        case F::Equal:
+            return v == ref;
+        case F::NotEqual:
+            return v != ref;
+        case F::GreaterThanEqual:
+            return v >= ref;
+        case F::GreaterThan:
+            return v > ref;
+        default:
+            return false;
+        }
+    }
+    return false;
+}
+
+void Liverpool::D1ExecSeq(const Vulkan::D1AheadDraw* ahead) {
+    if (ahead) {
+        Vulkan::D1Undo::Instance().SetExecSeq(ahead->seq);
+    }
+}
+
+void Liverpool::D1StartExec() {
+    d1_exec_regs = std::make_unique<Regs>(regs);
+    d1_fwd_regs = std::make_unique<Regs>(regs);
+    d1_exec_cb_extent = last_cb_extent;
+    d1_exec_db_extent = last_db_extent;
+    d1_pending_regs.reserve(1024);
+    auto exec = std::make_unique<Vulkan::D1Rec::Recorder>();
+    std::atomic<bool> started{false};
+    exec->Start([this, &started] {
+        Common::SetCurrentThreadName("shadPS4:GpuExecutor");
+        if (const char* prio = std::getenv("D1_GPU_PRIORITY"); prio && prio[0] == '1') {
+            Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
+        }
+        Vulkan::D1DrawPerf::t_gpu_thread = true;
+        d1_exec_id = std::this_thread::get_id();
+        Vulkan::D1DrawPerf::StartThreadProfiler("exec");
+        started = true;
+    });
+    while (!started) {
+        std::this_thread::yield();
+    }
+    d1_exec = std::move(exec);
+    LOG_INFO(Render, "D1_GPU_SPLIT: draws run on a second thread, the decoder runs ahead");
+    if (Vulkan::D1Undo::Enabled()) {
+        d1_look_regs = std::make_unique<Regs>(regs);
+        auto look = std::make_unique<Vulkan::D1Rec::Recorder>();
+        std::atomic<bool> look_started{false};
+        look->Start([this, &look_started] {
+            Common::SetCurrentThreadName("shadPS4:GpuLookup");
+            Vulkan::D1DrawPerf::t_gpu_thread = true;
+            d1_look_id = std::this_thread::get_id();
+            Vulkan::D1DrawPerf::StartThreadProfiler("look");
+            look_started = true;
+        });
+        while (!look_started) {
+            std::this_thread::yield();
+        }
+        d1_look = std::move(look);
+        LOG_INFO(Render, "D1_PIPELINE_AHEAD: pipelines are looked up on a third thread");
+    }
+}
+
+void Liverpool::D1StopExec() {
+    if (!d1_exec) {
+        return;
+    }
+    D1DrainExec();
+    d1_look.reset(); // D1_PIPELINE_AHEAD (it feeds the execution thread)
+    d1_exec.reset(); // stops the thread
+}
+
+void Liverpool::D1FlushRegs() {
+    if (d1_pending_regs.empty() && !d1_extents_dirty) {
+        return;
+    }
+    u32 words = 0;
+    for (const auto& r : d1_pending_regs) {
+        words += r.count;
+    }
+    struct Head {
+        Liverpool* self;
+        u32 ranges;
+        u32 words;
+        bool extents;
+        std::array<CbDbExtent, NUM_COLOR_BUFFERS> cb;
+        CbDbExtent db;
+    };
+    const u32 ranges = static_cast<u32>(d1_pending_regs.size());
+    const std::size_t bytes =
+        sizeof(Head) + ranges * sizeof(D1RegRange) + std::size_t{words} * sizeof(u32);
+    static constexpr auto apply_exec = [](void* raw) {
+        auto* h = static_cast<Head*>(raw);
+        const auto* rr = reinterpret_cast<const D1RegRange*>(h + 1);
+        const auto* data = reinterpret_cast<const u32*>(rr + h->ranges);
+        auto& exec = h->self->d1_exec_regs->reg_array;
+        for (u32 i = 0; i < h->ranges; ++i) {
+            std::memcpy(&exec[rr[i].offset], data, rr[i].count * sizeof(u32));
+            data += rr[i].count;
+        }
+        if (h->extents) {
+            h->self->d1_exec_cb_extent = h->cb;
+            h->self->d1_exec_db_extent = h->db;
+        }
+    };
+    // D1_PIPELINE_AHEAD: the lookup thread applies them to its registers and passes the same
+    // block on to the execution thread.
+    static constexpr auto apply_look = [](void* raw) {
+        auto* h = static_cast<Head*>(raw);
+        const auto* rr = reinterpret_cast<const D1RegRange*>(h + 1);
+        const auto* data = reinterpret_cast<const u32*>(rr + h->ranges);
+        auto& look = h->self->d1_look_regs->reg_array;
+        for (u32 i = 0; i < h->ranges; ++i) {
+            std::memcpy(&look[rr[i].offset], data, rr[i].count * sizeof(u32));
+            data += rr[i].count;
+        }
+        const std::size_t size =
+            reinterpret_cast<const std::byte*>(data) - static_cast<const std::byte*>(raw);
+        void* copy = h->self->d1_exec->Alloc(size, apply_exec);
+        std::memcpy(copy, raw, size);
+        h->self->d1_exec->Publish();
+    };
+    void* p = d1_look ? d1_look->Alloc(bytes, apply_look) : d1_exec->Alloc(bytes, apply_exec);
+    auto* h = new (p) Head{this, ranges, words, d1_extents_dirty, last_cb_extent, last_db_extent};
+    auto* rr = reinterpret_cast<D1RegRange*>(h + 1);
+    auto* data = reinterpret_cast<u32*>(rr + ranges);
+    for (u32 i = 0; i < ranges; ++i) {
+        const auto& r = d1_pending_regs[i];
+        rr[i] = r;
+        std::memcpy(data, &regs.reg_array[r.offset], r.count * sizeof(u32));
+        std::memcpy(&d1_fwd_regs->reg_array[r.offset], &regs.reg_array[r.offset],
+                    r.count * sizeof(u32));
+        data += r.count;
+    }
+    d1_pending_regs.clear();
+    d1_extents_dirty = false;
+    if (d1_look) {
+        d1_look->Publish();
+    }
+    if (++d1_forwards % 2048 == 0) {
+        D1CheckForwarded();
+    }
+}
+
+void Liverpool::D1CheckForwarded() {
+    // A register the decoder wrote without D1RegsWritten would leave the execution thread's copy
+    // stale. Compare what was forwarded with the registers now; send and log any difference.
+    static u32 logged = 0;
+    constexpr u32 Chunk = 64;
+    for (u32 at = 0; at < Regs::NumRegs; at += Chunk) {
+        if (std::memcmp(&regs.reg_array[at], &d1_fwd_regs->reg_array[at], Chunk * 4) == 0) {
+            continue;
+        }
+        for (u32 i = at; i < at + Chunk; ++i) {
+            if (regs.reg_array[i] != d1_fwd_regs->reg_array[i]) {
+                if (logged < 64) {
+                    ++logged;
+                    LOG_WARNING(Render,
+                                "D1_GPU_SPLIT: register {:#x} changed without being "
+                                "forwarded ({:#x} -> {:#x})",
+                                i, d1_fwd_regs->reg_array[i], regs.reg_array[i]);
+                }
+                d1_pending_regs.push_back({i, 1});
+            }
+        }
+    }
+}
+
+void Liverpool::D1RunDmaData(const PM4DmaData* dma_data) {
+    ASSERT(dma_data->command.das == 0);
+    if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
+        rasterizer->FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(), dma_data->data, true);
+    } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
+                dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
+               dma_data->dst_sel == DmaDataDst::Gds) {
+        rasterizer->CopyBuffer(dma_data->dst_addr_lo, dma_data->SrcAddress<VAddr>(),
+                               dma_data->NumBytes(), true, false);
+    } else if (dma_data->src_sel == DmaDataSrc::Data &&
+               (dma_data->dst_sel == DmaDataDst::Memory ||
+                dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+        rasterizer->FillBuffer(dma_data->DstAddress<VAddr>(), dma_data->NumBytes(), dma_data->data,
+                               false);
+    } else if (dma_data->src_sel == DmaDataSrc::Gds &&
+               (dma_data->dst_sel == DmaDataDst::Memory ||
+                dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+        rasterizer->CopyBuffer(dma_data->DstAddress<VAddr>(), dma_data->src_addr_lo,
+                               dma_data->NumBytes(), false, true);
+    } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
+                dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
+               (dma_data->dst_sel == DmaDataDst::Memory ||
+                dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
+        rasterizer->CopyBuffer(dma_data->DstAddress<VAddr>(), dma_data->SrcAddress<VAddr>(),
+                               dma_data->NumBytes(), false, false);
+    } else {
+        UNREACHABLE_MSG("WriteData src_sel = {}, dst_sel = {}", u32(dma_data->src_sel),
+                        u32(dma_data->dst_sel));
+    }
+}
+
+void Liverpool::D1CountDrain(PM4ItOpcode opcode) {
+    // D1_DRAW_STATS: which packets make the decoder wait, logged every 5 s.
+    if (!Vulkan::D1DrawPerf::StatsEnabled()) {
+        return;
+    }
+    ++d1_drain_counts[static_cast<u32>(opcode) & 0xFF];
+    const auto now = std::chrono::steady_clock::now();
+    if (now - d1_drain_logged < std::chrono::seconds(5)) {
+        return;
+    }
+    d1_drain_logged = now;
+    std::string top;
+    for (int n = 0; n < 6; ++n) {
+        u32 best = 0;
+        for (u32 i = 1; i < 256; ++i) {
+            if (d1_drain_counts[i] > d1_drain_counts[best]) {
+                best = i;
+            }
+        }
+        if (d1_drain_counts[best] == 0) {
+            break;
+        }
+        top += fmt::format("{}{:#x} x{}", top.empty() ? "" : ", ", best, d1_drain_counts[best]);
+        d1_drain_counts[best] = 0;
+    }
+    d1_drain_counts.fill(0);
+    LOG_INFO(Render, "D1_GPU_SPLIT: drains in 5 s by opcode: {}", top);
+}
+
+void Liverpool::D1DrainExec() {
+    if (!d1_exec) {
+        return;
+    }
+    D1Trace::Scope d1_trace{"drain"};
+    D1FlushRegs();
+    if (d1_look) {
+        d1_look->Sync(); // D1_PIPELINE_AHEAD: everything is on the execution thread's ring
+    }
+    d1_exec->Sync();
+    if (rasterizer && Vulkan::D1Rec::DeferCopies()) {
+        rasterizer->D1SyncRecorder();
     }
 }
 
@@ -235,6 +701,14 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
 
         const PM4ItOpcode opcode = header->type3.opcode;
+        if (d1_exec) {
+            if (D1ExecMustDrain(opcode, header, true)) {
+                D1CountDrain(opcode);
+                D1DrainExec(); // D1_GPU_SPLIT: DumpConstRam writes guest memory
+            }
+        } else if (Vulkan::D1Rec::DeferCopies()) {
+            D1DrainRecorder(opcode, header); // D1_RECORD_COPIES: DumpConstRam writes guest memory
+        }
         // Read the size before running the packet: once it signals the guest, the guest may
         // already reuse the buffer.
         const u32 packet_words = header->type3.NumWords() + 1;
@@ -252,6 +726,37 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
         }
         case PM4ItOpcode::DumpConstRam: {
             const auto* dump_const = reinterpret_cast<const PM4DumpConstRam*>(header);
+            if (d1_look) {
+                // D1_PIPELINE_AHEAD: the lookup thread writes it, so the pipeline lookups for the
+                // draws after it read these tables; the bytes it replaces are kept for the
+                // execution thread's reads for earlier draws, and the caches learn of the write
+                // in order. (The CE RAM may change before then, so the bytes go with it.)
+                const auto* src = cblock.constants_heap.data() + dump_const->Offset();
+                D1FlushRegs();
+                D1EmitLook([this, dst = dump_const->Address<u8*>(),
+                            bytes = std::vector<u8>(src, src + dump_const->Size())]() mutable {
+                    auto& undo = Vulkan::D1Undo::Instance();
+                    undo.Append(VAddr(dst), bytes.size());
+                    // A plain write: on a page the caches track it faults and invalidates them,
+                    // as the game's own writes do (thread-safe); elsewhere it costs nothing.
+                    std::memcpy(dst, bytes.data(), bytes.size());
+                });
+                break;
+            }
+            if (d1_exec) {
+                // D1_GPU_SPLIT: the draws that read it run in order on the execution thread;
+                // the CE RAM may change before then, so the bytes go with the command.
+                const auto* src = cblock.constants_heap.data() + dump_const->Offset();
+                std::vector<u8> bytes(src, src + dump_const->Size());
+                D1Exec([this, dst = dump_const->Address<void*>(), bytes = std::move(bytes)] {
+                    if (rasterizer && Vulkan::D1Rec::DeferCopies()) {
+                        // queued copies may read this memory
+                        rasterizer->D1SyncRecorderFor(VAddr(dst), bytes.size());
+                    }
+                    std::memcpy(dst, bytes.data(), bytes.size());
+                });
+                break;
+            }
             memcpy(dump_const->Address<void*>(),
                    cblock.constants_heap.data() + dump_const->Offset(), dump_const->Size());
             break;
@@ -363,6 +868,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
         case 3:
             const u32 count = header->type3.NumWords();
             const PM4ItOpcode opcode = header->type3.opcode;
+            if (d1_exec) {
+                if (D1ExecMustDrain(opcode, header, true)) {
+                    D1CountDrain(opcode);
+                    D1DrainExec(); // D1_GPU_SPLIT
+                }
+            } else if (Vulkan::D1Rec::DeferCopies()) {
+                D1DrainRecorder(opcode, header);
+            }
             switch (opcode) {
             case PM4ItOpcode::Nop: {
                 const auto* nop = reinterpret_cast<const PM4CmdNop*>(header);
@@ -374,6 +887,24 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 case PM4CmdNop::PayloadType::PatchedFlip: {
                     // There is no evidence that GPU CP drives flip events by parsing
                     // special NOP packets. For convenience lets assume that it does.
+                    if (d1_exec) {
+                        // D1_GPU_SPLIT: after the end-of-pipe label before it, which the
+                        // execution thread writes; the flip handler checks it.
+                        D1Exec([this] {
+                            const auto flip = [] {
+                                Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
+                            };
+                            // D1_LABEL_DEFER: the label it checks may be the recording thread's
+                            // to write (its handler presents, so it runs here, not there)
+                            if (rasterizer && Vulkan::Rasterizer::D1LabelDefer()) {
+                                rasterizer->D1SyncRecorder();
+                            }
+                            {
+                                flip();
+                            }
+                        });
+                        break;
+                    }
                     Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxFlip);
                     break;
                 }
@@ -413,6 +944,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             }
             case PM4ItOpcode::ClearState: {
                 regs.SetDefaults();
+                if (d1_exec) {
+                    // D1_GPU_SPLIT: drained before this packet, so both copies reset here.
+                    d1_exec_regs->SetDefaults();
+                    d1_fwd_regs->SetDefaults();
+                    if (d1_look_regs) {
+                        d1_look_regs->SetDefaults();
+                    }
+                }
                 break;
             }
             case PM4ItOpcode::SetConfigReg: {
@@ -420,6 +959,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 const auto reg_addr = Regs::ConfigRegWordOffset + set_data->reg_offset;
                 const auto* payload = reinterpret_cast<const u32*>(header + 2);
                 std::memcpy(&regs.reg_array[reg_addr], payload, (count - 1) * sizeof(u32));
+                D1RegsWritten(reg_addr, count - 1);
                 break;
             }
             case PM4ItOpcode::SetContextReg: {
@@ -428,6 +968,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 const auto* payload = reinterpret_cast<const u32*>(header + 2);
 
                 std::memcpy(&regs.reg_array[reg_addr], payload, (count - 1) * sizeof(u32));
+                D1RegsWritten(reg_addr, count - 1);
+                d1_extents_dirty = true; // the CB/DB extent hints below
                 D1TraceCoverPacket(reg_addr, payload, count - 1);
 
                 // In the case of HW, render target memory has alignment as color block operates on
@@ -509,6 +1051,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 } else {
                     std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                                 header + 2, set_size);
+                    D1RegsWritten(Regs::ShRegWordOffset + set_data->reg_offset, set_size / 4);
                 }
                 break;
             }
@@ -516,6 +1059,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 const auto* set_data = reinterpret_cast<const PM4CmdSetData*>(header);
                 std::memcpy(&regs.reg_array[Regs::UconfigRegWordOffset + set_data->reg_offset],
                             header + 2, (count - 1) * sizeof(u32));
+                D1RegsWritten(Regs::UconfigRegWordOffset + set_data->reg_offset, count - 1);
                 break;
             }
             case PM4ItOpcode::SetPredication: {
@@ -525,6 +1069,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             case PM4ItOpcode::IndexType: {
                 const auto* index_type = reinterpret_cast<const PM4CmdDrawIndexType*>(header);
                 regs.index_buffer_type.raw = index_type->raw;
+                D1RegsWritten(regs.index_buffer_type);
                 break;
             }
             case PM4ItOpcode::DrawIndex2: {
@@ -534,6 +1079,10 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 regs.index_base_address.base_addr_hi = draw_index->index_base_hi;
                 regs.num_indices = draw_index->index_count;
                 regs.draw_initiator = draw_index->draw_initiator;
+                D1RegsWritten(regs.max_index_size);
+                D1RegsWritten(regs.index_base_address);
+                D1RegsWritten(regs.num_indices);
+                D1RegsWritten(regs.draw_initiator);
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
@@ -541,6 +1090,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
+                if (d1_exec) {
+                    D1ExecDraw([this, cmd_address](const Vulkan::D1AheadDraw* ahead) {
+                        rasterizer->ScopeMarker("gfx:{}:DrawIndex2",
+                                                fmt::make_format_args(cmd_address),
+                                                [&] { rasterizer->Draw(true, 0, ahead); });
+                    });
+                    break;
+                }
                 rasterizer->ScopeMarker("gfx:{}:DrawIndex2", fmt::make_format_args(cmd_address),
                                         [&] { rasterizer->Draw(true); });
                 break;
@@ -551,6 +1108,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 regs.max_index_size = draw_index_off->max_size;
                 regs.num_indices = draw_index_off->index_count;
                 regs.draw_initiator = draw_index_off->draw_initiator;
+                D1RegsWritten(regs.max_index_size);
+                D1RegsWritten(regs.num_indices);
+                D1RegsWritten(regs.draw_initiator);
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
@@ -558,6 +1118,15 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
+                if (d1_exec) {
+                    const u32 index_offset = draw_index_off->index_offset;
+                    D1ExecDraw([this, cmd_address, index_offset](const Vulkan::D1AheadDraw* ahead) {
+                        rasterizer->ScopeMarker(
+                            "gfx:{}:DrawIndexOffset2", fmt::make_format_args(cmd_address),
+                            [&] { rasterizer->Draw(true, index_offset, ahead); });
+                    });
+                    break;
+                }
                 rasterizer->ScopeMarker(
                     "gfx:{}:DrawIndexOffset2", fmt::make_format_args(cmd_address),
                     [&] { rasterizer->Draw(true, draw_index_off->index_offset); });
@@ -567,6 +1136,8 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 const auto* draw_index = reinterpret_cast<const PM4CmdDrawIndexAuto*>(header);
                 regs.num_indices = draw_index->index_count;
                 regs.draw_initiator = draw_index->draw_initiator;
+                D1RegsWritten(regs.num_indices);
+                D1RegsWritten(regs.draw_initiator);
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
@@ -574,6 +1145,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     break;
                 }
                 const auto cmd_address = reinterpret_cast<const void*>(header);
+                if (d1_exec) {
+                    D1ExecDraw([this, cmd_address](const Vulkan::D1AheadDraw* ahead) {
+                        rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto",
+                                                fmt::make_format_args(cmd_address),
+                                                [&] { rasterizer->Draw(false, 0, ahead); });
+                    });
+                    break;
+                }
                 rasterizer->ScopeMarker("gfx:{}:DrawIndexAuto", fmt::make_format_args(cmd_address),
                                         [&] { rasterizer->Draw(false); });
                 break;
@@ -644,6 +1223,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 const auto offset = draw_index_indirect->data_offset;
                 const auto stride = sizeof(DrawIndexedIndirectArgs);
                 regs.max_index_size = index_buffer_num_indices;
+                D1RegsWritten(regs.max_index_size);
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
@@ -664,6 +1244,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     reinterpret_cast<const PM4CmdDrawIndexIndirectMulti*>(header);
                 const auto offset = draw_index_indirect->data_offset;
                 regs.max_index_size = index_buffer_num_indices;
+                D1RegsWritten(regs.max_index_size);
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
@@ -685,6 +1266,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     reinterpret_cast<const PM4CmdDrawIndexIndirectCountMulti*>(header);
                 const auto offset = draw_index_indirect->data_offset;
                 regs.max_index_size = index_buffer_num_indices;
+                D1RegsWritten(regs.max_index_size);
                 if (DebugState.DumpingCurrentReg()) {
                     DebugState.PushRegsDump(base_addr, reinterpret_cast<uintptr_t>(header), regs);
                 }
@@ -745,12 +1327,14 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             case PM4ItOpcode::NumInstances: {
                 const auto* num_instances = reinterpret_cast<const PM4CmdDrawNumInstances*>(header);
                 regs.num_instances.num_instances = num_instances->num_instances;
+                D1RegsWritten(regs.num_instances);
                 break;
             }
             case PM4ItOpcode::IndexBase: {
                 const auto* index_base = reinterpret_cast<const PM4CmdDrawIndexBase*>(header);
                 regs.index_base_address.base_addr_lo = index_base->addr_lo;
                 regs.index_base_address.base_addr_hi = index_base->addr_hi;
+                D1RegsWritten(regs.index_base_address);
                 break;
             }
             case PM4ItOpcode::IndexBufferSize: {
@@ -773,6 +1357,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     // TODO: handle proper synchronization, for now signal that update is done
                     // immediately
                     regs.cp_strmout_cntl.offset_update_done = 1;
+                    D1RegsWritten(regs.cp_strmout_cntl);
                 } else if (event->event_index.Value() == EventIndex::ZpassDone) {
                     if (event->event_type.Value() == EventType::PixelPipeStatDump && rasterizer &&
                         rasterizer->OcclusionDump(event->Address<u64*>(), num_counter_pairs)) {
@@ -810,6 +1395,71 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
             }
             case PM4ItOpcode::EventWriteEop: {
                 const auto* event_eop = reinterpret_cast<const PM4CmdEventWriteEop*>(header);
+                if (d1_exec) {
+                    // D1_GPU_SPLIT: the label and the interrupt go out once the execution thread
+                    // has run the draws before them, as they did after the decoder drained it.
+                    // D1_LABEL_PREDICT: the value it will write, for WAIT_REG_MEMs decoded before
+                    // the execution thread gets to it.
+                    u64 d1_label_seq = 0;
+                    const auto data_sel = event_eop->data_sel.Value();
+                    if (D1LabelPredict() &&
+                        (data_sel == DataSelect::Data32Low || data_sel == DataSelect::Data64)) {
+                        const u64 done = d1_labels_done.load(std::memory_order_acquire);
+                        while (!d1_pending_labels.empty() &&
+                               d1_pending_labels.front().seq <= done) {
+                            d1_pending_labels.pop_front();
+                        }
+                        d1_label_seq = ++d1_labels_seq;
+                        d1_pending_labels.push_back({d1_label_seq, VAddr(event_eop->Address<u32>()),
+                                                     data_sel == DataSelect::Data64
+                                                         ? event_eop->DataQWord()
+                                                         : event_eop->DataDWord(),
+                                                     data_sel == DataSelect::Data64 ? 8u : 4u});
+                    }
+                    D1Exec([this, packet = *event_eop, d1_label_seq] {
+                        D1Trace::Mark("eop");
+                        const auto signal = [this, packet, d1_label_seq] {
+                            packet.SignalFence(
+                                [](void* address, u64 data, u32 num_bytes) {
+                                    auto* memory = Core::Memory::Instance();
+                                    ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                                },
+                                [] {
+                                    Platform::IrqC::Instance()->Signal(
+                                        Platform::InterruptId::GfxEop);
+                                });
+                            if (d1_label_seq) {
+                                d1_labels_done.store(d1_label_seq, std::memory_order_release);
+                            }
+                        };
+                        if (rasterizer) {
+                            rasterizer->OnFence();
+                            // D1_LABEL_DEFER: the recording thread writes the label after the
+                            // copies queued before it, instead of this thread waiting for them.
+                            // (only a label without an interrupt: interrupt handlers may present,
+                            // which waits for the recording thread)
+                            if (packet.int_sel.Value() == InterruptSelect::None &&
+                                rasterizer->D1AfterRecorded(signal)) {
+                                return;
+                            }
+                            if (Vulkan::D1Rec::DeferCopies()) {
+                                rasterizer->D1SyncRecorder(); // their copies are made
+                            }
+                        }
+                        packet.SignalFence(
+                            [](void* address, u64 data, u32 num_bytes) {
+                                auto* memory = Core::Memory::Instance();
+                                ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                            },
+                            [] {
+                                Platform::IrqC::Instance()->Signal(Platform::InterruptId::GfxEop);
+                            });
+                        if (d1_label_seq) {
+                            d1_labels_done.store(d1_label_seq, std::memory_order_release);
+                        }
+                    });
+                    break;
+                }
                 if (rasterizer) {
                     rasterizer->OnFence();
                 }
@@ -826,36 +1476,29 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 if (dma_data->dst_addr_lo == 0x3022C || !rasterizer) {
                     break;
                 }
-                ASSERT(dma_data->command.das == 0);
-                if (dma_data->src_sel == DmaDataSrc::Data && dma_data->dst_sel == DmaDataDst::Gds) {
-                    rasterizer->FillBuffer(dma_data->dst_addr_lo, dma_data->NumBytes(),
-                                           dma_data->data, true);
-                } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
-                            dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
-                           dma_data->dst_sel == DmaDataDst::Gds) {
-                    rasterizer->CopyBuffer(dma_data->dst_addr_lo, dma_data->SrcAddress<VAddr>(),
-                                           dma_data->NumBytes(), true, false);
-                } else if (dma_data->src_sel == DmaDataSrc::Data &&
-                           (dma_data->dst_sel == DmaDataDst::Memory ||
-                            dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
-                    rasterizer->FillBuffer(dma_data->DstAddress<VAddr>(), dma_data->NumBytes(),
-                                           dma_data->data, false);
-                } else if (dma_data->src_sel == DmaDataSrc::Gds &&
-                           (dma_data->dst_sel == DmaDataDst::Memory ||
-                            dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
-                    rasterizer->CopyBuffer(dma_data->DstAddress<VAddr>(), dma_data->src_addr_lo,
-                                           dma_data->NumBytes(), false, true);
-                } else if ((dma_data->src_sel == DmaDataSrc::Memory ||
-                            dma_data->src_sel == DmaDataSrc::MemoryUsingL2) &&
-                           (dma_data->dst_sel == DmaDataDst::Memory ||
-                            dma_data->dst_sel == DmaDataDst::MemoryUsingL2)) {
-                    rasterizer->CopyBuffer(dma_data->DstAddress<VAddr>(),
-                                           dma_data->SrcAddress<VAddr>(), dma_data->NumBytes(),
-                                           false, false);
-                } else {
-                    UNREACHABLE_MSG("WriteData src_sel = {}, dst_sel = {}", u32(dma_data->src_sel),
-                                    u32(dma_data->dst_sel));
+                if (d1_exec) {
+                    // D1_GPU_SPLIT: copies and fills run in order on the execution thread.
+                    D1Exec([this, packet = *dma_data] {
+                        if (Vulkan::D1Rec::DeferCopies()) {
+                            // queued copies may read the memory it writes (D1_CONST_SYNC_RANGE:
+                            // only those that do are waited for)
+                            if (packet.dst_sel == DmaDataDst::Memory ||
+                                packet.dst_sel == DmaDataDst::MemoryUsingL2) {
+                                rasterizer->D1SyncRecorderFor(packet.DstAddress<VAddr>(),
+                                                              packet.NumBytes());
+                            } else {
+                                rasterizer->D1SyncRecorder();
+                            }
+                        }
+                        D1RunDmaData(&packet);
+                    });
+                    if (Vulkan::D1Undo::Enabled()) {
+                        // D1_PIPELINE_AHEAD: the lookups after it must see what it wrote
+                        D1DrainExec();
+                    }
+                    break;
                 }
+                D1RunDmaData(dma_data);
                 break;
             }
             case PM4ItOpcode::WriteData: {
@@ -863,6 +1506,27 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                 ASSERT(write_data->dst_sel.Value() == 2 || write_data->dst_sel.Value() == 5);
                 const u32 data_size = (header->type3.count.Value() - 2) * 4;
                 u64* address = write_data->Address<u64*>();
+                if (d1_exec && !write_data->wr_one_addr.Value()) {
+                    // D1_GPU_SPLIT: written once the execution thread has run what came before.
+                    const auto* src = reinterpret_cast<const u8*>(write_data->data);
+                    D1Exec([this, address,
+                            bytes = std::vector<u8>(src, src + data_size)]() mutable {
+                        if (rasterizer) {
+                            rasterizer->OnFence();
+                            // D1_LABEL_DEFER: written by the recording thread after its copies
+                            if (rasterizer->D1AfterRecorded([address, bytes = std::move(bytes)] {
+                                    std::memcpy(address, bytes.data(), bytes.size());
+                                })) {
+                                return;
+                            }
+                            if (Vulkan::D1Rec::DeferCopies()) {
+                                rasterizer->D1SyncRecorder();
+                            }
+                        }
+                        std::memcpy(address, bytes.data(), bytes.size());
+                    });
+                    break;
+                }
                 if (!write_data->wr_one_addr.Value()) {
                     if (rasterizer) {
                         rasterizer->OnFence();
@@ -928,7 +1592,11 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     vo_port->WaitVoLabel([&] { return wait_reg_mem->Test(regs.reg_array); });
                     break;
                 }
+                if (D1WaitSatisfiedAhead(wait_reg_mem)) {
+                    break; // D1_LABEL_PREDICT
+                }
                 Vulkan::D1DrawPerf::WaitSpin d1_spin;
+                D1Trace::Scope d1_trace{"wait_reg_mem", u64(uintptr_t(wait_addr))};
                 while (!wait_reg_mem->Test(regs.reg_array)) {
                     D1WaitSpin(d1_spin, Vulkan::D1DrawPerf::WaitKind::RegMem);
                     YIELD_GFX();
@@ -1015,6 +1683,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb) {
                     }
                 }
                 regs.cp_strmout_cntl.offset_update_done = 1;
+                D1RegsWritten(regs.cp_strmout_cntl);
                 break;
             }
             case PM4ItOpcode::GetLodStats: {
@@ -1105,6 +1774,14 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         }
 
         const PM4ItOpcode opcode = header->type3.opcode;
+        if (d1_exec) {
+            if (D1ExecMustDrain(opcode, header, false)) {
+                D1CountDrain(opcode);
+                D1DrainExec(); // D1_GPU_SPLIT
+            }
+        } else if (Vulkan::D1Rec::DeferCopies()) {
+            D1DrainRecorder(opcode, header);
+        }
 
         const auto* it_body = reinterpret_cast<const u32*>(header) + 1;
         switch (opcode) {
@@ -1210,6 +1887,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
             } else {
                 std::memcpy(&regs.reg_array[Regs::ShRegWordOffset + set_data->reg_offset],
                             header + 2, set_size);
+                D1RegsWritten(Regs::ShRegWordOffset + set_data->reg_offset, set_size / 4);
             }
             break;
         }

@@ -21,8 +21,9 @@ struct std::hash<vk::ShaderModule> {
 };
 
 namespace AmdGpu {
+union Regs;
 class Liverpool;
-}
+} // namespace AmdGpu
 
 namespace Serialization {
 struct Archive;
@@ -85,6 +86,12 @@ public:
 
     const GraphicsPipeline* GetGraphicsPipeline(const DrawIndirectParams params = {});
 
+    /// D1_PIPELINE_AHEAD: the GPU command decoder looks pipelines up on its own registers (the
+    /// execution thread's are behind); null restores the execution thread's.
+    void D1SetRegs(const AmdGpu::Regs* regs) {
+        d1_regs = regs;
+    }
+
     const ComputePipeline* GetComputePipeline();
 
     using Result = std::tuple<const Shader::Info*, vk::ShaderModule, u64>;
@@ -123,6 +130,8 @@ private:
     const Instance& instance;
     Scheduler& scheduler;
     AmdGpu::Liverpool* liverpool;
+    const AmdGpu::Regs* d1_regs{}; ///< D1_PIPELINE_AHEAD
+    const AmdGpu::Regs& D1Regs() const;
     DescriptorHeap desc_heap;
     vk::UniquePipelineCache pipeline_cache;
     vk::UniquePipelineLayout pipeline_layout;

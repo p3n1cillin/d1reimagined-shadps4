@@ -869,6 +869,8 @@ set(COMMON src/common/logging/classes.cpp
            src/common/string_util.cpp
            src/common/string_util.h
            src/common/thread.cpp
+           src/common/d1_trace.cpp
+           src/common/d1_trace.h
            src/common/thread.h
            src/common/types.h
            src/common/uint128.h
@@ -1246,6 +1248,8 @@ set(VIDEO_CORE src/video_core/amdgpu/cb_db_extent.h
                src/video_core/buffer_cache/region_manager.h
                src/video_core/renderer_vulkan/d1_draw_perf.cpp
                src/video_core/renderer_vulkan/d1_draw_perf.h
+               src/video_core/renderer_vulkan/d1_proc_profile.cpp
+               src/video_core/renderer_vulkan/d1_proc_profile.h
                src/video_core/renderer_vulkan/liverpool_to_vk.cpp
                src/video_core/renderer_vulkan/liverpool_to_vk.h
                src/video_core/renderer_vulkan/vk_common.cpp

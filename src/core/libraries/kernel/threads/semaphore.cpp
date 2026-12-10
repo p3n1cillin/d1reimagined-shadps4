@@ -7,6 +7,7 @@
 #include <mutex>
 #include <semaphore>
 
+#include "common/d1_trace.h"
 #include "core/libraries/kernel/sync/semaphore.h"
 
 #include "common/logging/log.h"
@@ -157,6 +158,7 @@ public:
     ~OrbisSem() = default;
 
     s32 Wait(bool can_block, s32 need_count, u32* timeout) {
+        D1Trace::Scope d1_trace{"sema_wait"};
         std::unique_lock lk{mutex};
         if (token_count >= need_count) {
             token_count -= need_count;

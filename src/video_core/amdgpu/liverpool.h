@@ -3,9 +3,13 @@
 
 #pragma once
 
+#include <array>
+#include <chrono>
 #include <condition_variable>
 #include <coroutine>
+#include <deque>
 #include <exception>
+#include <memory>
 #include <mutex>
 #include <semaphore>
 #include <span>
@@ -20,16 +24,22 @@
 #include "video_core/amdgpu/cb_db_extent.h"
 #include "video_core/amdgpu/pm4_cmds.h"
 #include "video_core/amdgpu/regs.h"
+#include "video_core/renderer_vulkan/d1_recorder.h"
 
 namespace Vulkan {
 class Rasterizer;
-}
+struct D1AheadDraw;
+} // namespace Vulkan
 
 namespace Libraries::VideoOut {
 struct VideoOutPort;
 }
 
 namespace AmdGpu {
+
+enum class PM4ItOpcode : u32;
+struct PM4DmaData;
+struct PM4CmdWaitRegMem;
 
 struct Liverpool {
     static constexpr u32 GfxQueueId = 0u;
@@ -64,6 +74,25 @@ struct Liverpool {
     u32 index_buffer_num_indices{};
     std::array<CbDbExtent, NUM_COLOR_BUFFERS> last_cb_extent{};
     CbDbExtent last_db_extent{};
+
+    /// D1_GPU_SPLIT=1: the register state the rasterizer draws with. With the split, draws run on
+    /// an execution thread with their own copy, updated in packet order with the registers the
+    /// decoder wrote; otherwise these are the decoder's registers.
+    Regs& RenderRegs() {
+        return d1_exec ? *d1_exec_regs : regs;
+    }
+    std::array<CbDbExtent, NUM_COLOR_BUFFERS>& RenderCbExtent() {
+        return d1_exec ? d1_exec_cb_extent : last_cb_extent;
+    }
+    CbDbExtent& RenderDbExtent() {
+        return d1_exec ? d1_exec_db_extent : last_db_extent;
+    }
+    /// The decoder or (D1_GPU_SPLIT) the execution thread: the threads that run the rasterizer.
+    bool IsGpuThread(std::thread::id id) const {
+        // (not the D1_PIPELINE_AHEAD lookup thread: it holds no cache locks, and its writes
+        // fault like the game's own)
+        return id == gpu_id || (d1_exec && id == d1_exec_id.load());
+    }
 
 public:
     explicit Liverpool();
@@ -227,6 +256,132 @@ private:
     } cblock{};
 
     Vulkan::Rasterizer* rasterizer{};
+
+    /// D1_RECORD_COPIES: waits for the recording thread before a packet the game can observe.
+    void D1DrainRecorder(PM4ItOpcode opcode, const void* header);
+
+    // D1_GPU_SPLIT: the decoder (this thread) forwards register writes and draws to an execution
+    // thread through a command ring; any other packet first waits until the ring is empty.
+    void D1StartExec();
+    void D1StopExec();
+    /// Records that the decoder wrote `count` registers from word `offset`.
+    void D1RegsWritten(u32 offset, u32 count) {
+        if (d1_exec) {
+            d1_pending_regs.push_back({offset, count});
+        }
+    }
+    template <typename T>
+    void D1RegsWritten(const T& field) {
+        D1RegsWritten(
+            static_cast<u32>(reinterpret_cast<const u32*>(&field) - regs.reg_array.data()),
+            static_cast<u32>((sizeof(T) + 3) / 4));
+    }
+    /// Sends the registers written since the last call to the execution thread.
+    void D1FlushRegs();
+    /// Waits until the execution thread (and the recording thread) have run everything sent.
+    void D1DrainExec();
+    static void D1ExecSeq(const Vulkan::D1AheadDraw* ahead);
+    static bool D1LabelPredict();
+    bool D1WaitSatisfiedAhead(const PM4CmdWaitRegMem* wait);
+    Vulkan::D1AheadDraw* D1LookAhead();
+    void D1FreeAhead(Vulkan::D1AheadDraw* ahead);
+    /// D1_PIPELINE_AHEAD: finished D1AheadDraws, reused (allocated on the lookup thread and
+    /// freed on the execution thread, each draw's took ~2% of the latter in the allocator)
+    std::mutex d1_ahead_pool_mutex;
+    std::vector<Vulkan::D1AheadDraw*> d1_ahead_pool;
+    /// Whether a packet must wait for the execution thread before the decoder runs it.
+    static bool D1ExecMustDrain(PM4ItOpcode opcode, const void* header, bool queue_forwards);
+    /// The graphics queue's DMA_DATA body (on the decoder, or forwarded to the execution thread).
+    void D1RunDmaData(const PM4DmaData* dma_data);
+    /// D1_DRAW_STATS: counts the packets that drain the execution thread, logged every 5 s.
+    void D1CountDrain(PM4ItOpcode opcode);
+    /// Runs `fn` on the execution thread after the registers written so far.
+    template <typename F>
+    void D1Exec(F&& fn) {
+        D1FlushRegs();
+        if (d1_look) {
+            // D1_PIPELINE_AHEAD: through the lookup thread, which passes it on in order.
+            D1EmitLook([this, fn = std::forward<F>(fn)]() mutable { D1EmitExec(std::move(fn)); });
+            return;
+        }
+        D1EmitExec(std::forward<F>(fn));
+    }
+    /// Queues `fn` on the execution thread's ring as is (the producer: the decoder, or with
+    /// D1_PIPELINE_AHEAD the lookup thread).
+    template <typename F>
+    void D1EmitExec(F&& fn) {
+        struct Command {
+            std::decay_t<F> fn;
+            void operator()() {
+                fn();
+            }
+        };
+        d1_exec->Emit<Command>(std::forward<F>(fn));
+        d1_exec->Publish();
+    }
+    /// D1_PIPELINE_AHEAD: queues `fn` on the lookup thread.
+    template <typename F>
+    void D1EmitLook(F&& fn) {
+        struct Command {
+            std::decay_t<F> fn;
+            void operator()() {
+                fn();
+            }
+        };
+        d1_look->Emit<Command>(std::forward<F>(fn));
+        d1_look->Publish();
+    }
+    /// A draw: `fn(ahead)` runs on the execution thread; with D1_PIPELINE_AHEAD the lookup thread
+    /// looks its pipeline up first, on its registers.
+    template <typename F>
+    void D1ExecDraw(F&& fn) {
+        D1FlushRegs();
+        if (d1_look) {
+            D1EmitLook([this, fn = std::forward<F>(fn)]() mutable {
+                Vulkan::D1AheadDraw* ahead = D1LookAhead(); // freed after the draw
+                D1EmitExec([this, fn = std::move(fn), ahead]() mutable {
+                    D1ExecSeq(ahead);
+                    fn(ahead);
+                    D1FreeAhead(ahead);
+                });
+            });
+            return;
+        }
+        D1EmitExec([fn = std::forward<F>(fn)]() mutable { fn(nullptr); });
+    }
+    void D1CheckForwarded();
+
+    struct D1RegRange {
+        u32 offset;
+        u32 count;
+    };
+    std::unique_ptr<Vulkan::D1Rec::Recorder> d1_exec;
+    std::unique_ptr<Regs> d1_exec_regs; ///< the execution thread's registers
+    /// D1_LABEL_PREDICT: label writes of end-of-pipe events sent to the execution thread and not
+    /// yet run there (decoder only), and the last one it has run.
+    struct D1PendingLabel {
+        u64 seq;
+        VAddr addr;
+        u64 value;
+        u32 size;
+    };
+    std::deque<D1PendingLabel> d1_pending_labels;
+    u64 d1_labels_seq = 0;
+    std::atomic<u64> d1_labels_done{0};
+    /// D1_PIPELINE_AHEAD: the lookup thread between the decoder and the execution thread, and
+    /// its registers (it applies register writes, looks pipelines up and writes CE RAM dumps)
+    std::unique_ptr<Vulkan::D1Rec::Recorder> d1_look;
+    std::unique_ptr<Regs> d1_look_regs;
+    std::atomic<std::thread::id> d1_look_id{};
+    std::unique_ptr<Regs> d1_fwd_regs; ///< the decoder's copy of what it has forwarded (checks)
+    std::array<CbDbExtent, NUM_COLOR_BUFFERS> d1_exec_cb_extent{};
+    CbDbExtent d1_exec_db_extent{};
+    std::vector<D1RegRange> d1_pending_regs;
+    bool d1_extents_dirty = false;
+    u32 d1_forwards = 0;
+    std::atomic<std::thread::id> d1_exec_id{};
+    std::array<u32, 256> d1_drain_counts{};
+    std::chrono::steady_clock::time_point d1_drain_logged{};
     Libraries::VideoOut::VideoOutPort* vo_port{};
     const bool guest_markers_enabled;
     std::jthread process_thread{};

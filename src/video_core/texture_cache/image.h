@@ -183,6 +183,8 @@ public:
     SmallVector<BackingImage, 2> backing_images;
     BackingImage* backing{};
     u64* memory_usage_counter{};
+    /// D1_LUT_INPLACE: array layers the Vulkan image has room for (0: info.resources.layers)
+    u32 d1_layer_capacity{};
     u64 image_uid{};
     u64 lru_id{};
     u64 tick_accessed_last{};

@@ -14,6 +14,7 @@
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/buffer_cache/memory_tracker.h"
 #include "video_core/buffer_cache/region_definitions.h"
+#include "video_core/renderer_vulkan/d1_undo.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
@@ -213,16 +214,65 @@ void BufferCache::DownloadMemory(const Buffer* arena, VAddr device_addr, u64 siz
     }
 }
 
+void BufferCache::D1RetireCopies() {
+    const auto* rec = scheduler.D1RecorderOrNull();
+    if (!rec) {
+        d1_pending_copies.clear();
+        return;
+    }
+    const u64 consumed = rec->Consumed();
+    while (!d1_pending_copies.empty() && d1_pending_copies.front().end <= consumed) {
+        d1_pending_copies.pop_front();
+    }
+}
+
+bool BufferCache::D1CopiesPending(VAddr addr, u64 size) {
+    D1RetireCopies();
+    for (const auto& copy : d1_pending_copies) {
+        if (copy.addr < addr + size && addr < copy.addr + copy.size) {
+            return true;
+        }
+    }
+    return false;
+}
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         ObtainBufferFlags flags) {
     const bool is_written = True(flags & ObtainBufferFlags::IsWritten);
     const bool is_texel_buffer = True(flags & ObtainBufferFlags::IsTexelBuffer);
-    const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer);
+    const bool skip_stream_buffer = True(flags & ObtainBufferFlags::IgnoreStreamBuffer) ||
+                                    True(flags & ObtainBufferFlags::D1ForceArena);
     // For read-only buffers use device local stream buffer to reduce renderpass breaks.
     if (!is_written && !skip_stream_buffer && size <= STREAM_THRESHOLD &&
         !IsRegionGpuModified(device_addr, size)) {
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
-        memory->CopySparseMemory(device_addr, data, size);
+        // D1_RECORD_COPIES: inside a draw the recording thread copies the data (the region is
+        // reserved here; the command processor waits for the copy before the game can see GPU
+        // progress). Coherent memory only: a flush would have to follow the copy.
+        Vulkan::D1Rec::Recorder* rec = Vulkan::D1Rec::DeferCopies() && stream_buffer.is_coherent
+                                           ? scheduler.D1Deferring()
+                                           : nullptr;
+        if (rec) {
+            struct Copy {
+                Core::MemoryManager* memory;
+                VAddr address;
+                u8* dst;
+                u32 size;
+                u64 d1_seq;
+                void operator()() {
+                    memory->CopySparseMemory(address, dst, size);
+                    Vulkan::D1Undo::Instance().Patch(address, dst, size, d1_seq);
+                }
+            };
+            rec->Emit<Copy>(memory, device_addr, data, size, Vulkan::D1Undo::Instance().ExecSeq());
+            rec->Publish();
+            D1RetireCopies();
+            d1_pending_copies.push_back({rec->Head(), device_addr, size});
+        } else {
+            memory->CopySparseMemory(device_addr, data, size);
+            Vulkan::D1Undo::Instance().Patch(device_addr, data, size,
+                                             Vulkan::D1Undo::Instance().ExecSeq());
+        }
         stream_buffer.Commit();
         return {&stream_buffer, offset};
     }
@@ -240,15 +290,74 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     return {arena, arena->Offset(device_addr)};
 }
 
+// D1_GEOMETRY_ARENA: Destiny draws ~9,000 times a frame in the Tower, and every vertex or index
+// range up to 16 KB was copied from guest memory into the stream buffer for each draw (~0.9 us of
+// a ~4 us draw), though most meshes never change. Such a range is now uploaded into the arena the
+// first time it is drawn; the arena's page tracking write-protects it, so while the CPU leaves it
+// alone later draws bind it in place with no copy. A page the CPU rewrites afterwards is geometry
+// the game rebuilds (UI, particles): it goes back to the per-draw copy for good, so it costs one
+// write fault and one upload at most.
+std::pair<const Buffer*, u64> BufferCache::D1ObtainGeometry(VAddr device_addr, u32 size) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("D1_GEOMETRY_ARENA");
+        return v && v[0] == '1';
+    }();
+    if (!enabled || size == 0 || size > STREAM_THRESHOLD) {
+        return ObtainBuffer(device_addr, size);
+    }
+    constexpr u64 PageShift = 12; // the memory tracker's 4 KB pages
+    const u64 first = device_addr >> PageShift;
+    const u64 last = (device_addr + size - 1) >> PageShift;
+    bool uploaded = true;
+    for (u64 page = first; page <= last; ++page) {
+        if (d1_dynamic_pages.contains(page)) {
+            return ObtainBuffer(device_addr, size);
+        }
+        uploaded &= d1_arena_pages.contains(page);
+    }
+    if (uploaded && IsRegionCpuModified(device_addr, size)) {
+        // The CPU wrote it since the upload: copy it for each draw from now on.
+        for (u64 page = first; page <= last; ++page) {
+            d1_arena_pages.erase(page);
+            d1_dynamic_pages.insert(page);
+        }
+        return ObtainBuffer(device_addr, size);
+    }
+    if (!uploaded) {
+        for (u64 page = first; page <= last; ++page) {
+            d1_arena_pages.insert(page);
+        }
+    }
+    // First sight uploads the range; later, a clean range is bound where it lies.
+    return ObtainBuffer(device_addr, size, ObtainBufferFlags::D1ForceArena);
+}
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {
     if (IsRegionGpuModified(device_addr, size)) {
         return ObtainBuffer(device_addr, size);
     }
     const auto staging = staging_pool.Request(size, VideoCore::MemoryType::HostUncached,
                                               instance.StorageMinAlignment());
+    // D1_ASYNC_UPLOAD: a large texture's copy runs on a worker; the staging range is not reused
+    // before the GPU has run this submit, and submits and the game-visible points wait for it.
+    if (Vulkan::D1Rec::AsyncUpload() && size >= 64_KB) {
+        Vulkan::D1Rec::UploadPool::Instance().Submit(
+            [memory = memory, device_addr, staging, seq = Vulkan::D1Undo::Instance().ExecSeq()] {
+                memory->CopySparseMemory(device_addr, staging.mapped, staging.size);
+                Vulkan::D1Undo::Instance().Patch(device_addr, staging.mapped, staging.size, seq);
+                staging.Flush();
+            });
+        return {staging.buffer, staging.offset};
+    }
     memory->CopySparseMemory(device_addr, staging.mapped, staging.size);
+    Vulkan::D1Undo::Instance().Patch(device_addr, staging.mapped, staging.size,
+                                     Vulkan::D1Undo::Instance().ExecSeq());
     staging.Flush();
     return {staging.buffer, staging.offset};
+}
+
+u64 BufferCache::D1GeometryEpoch() const noexcept {
+    return memory_tracker->D1CpuMarks() + d1_arena_epoch;
 }
 
 bool BufferCache::IsRegionCpuModified(VAddr addr, size_t size) {
@@ -338,6 +447,7 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     const auto* last_arena = address_space[last_page];
     if (first_arena == last_arena) {
         if (!first_arena) {
+            ++d1_arena_epoch;
             const u64 base_block = Common::AlignDownPow2<u64>(first_block, blocks_per_arena_page);
             const u64 num_pages = last_page - first_page + 1;
             const auto* new_arena =
@@ -350,6 +460,7 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     }
 
     LOG_WARNING(Render, "Migrating arena");
+    ++d1_arena_epoch;
 
     const u64 first_addr = first_arena ? first_arena->cpu_addr : (first_page << ARENA_PAGE_BITS);
     const u64 first_size = first_arena ? first_arena->size_bytes : ARENA_PAGE_SIZE;
@@ -383,6 +494,28 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
 }
 
 void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
+    // D1_ARENA_CHUNK_KB=N: make the whole aligned N KB chunk around the request resident. Each
+    // residency change allocates device memory, binds it sparsely and copies page-table entries
+    // (ending the render pass), one 16 KB block at a time; walking into a new area of the Tower
+    // did that ~100 times a second, and those seconds held the 3-15 ms draws. Residency is never
+    // released, so a larger chunk only costs device memory.
+    static const u64 d1_chunk_blocks = [this] {
+        const char* v = std::getenv("D1_ARENA_CHUNK_KB");
+        const u64 bytes = v ? std::strtoull(v, nullptr, 10) * 1024 : 0;
+        return bytes > block_size ? std::bit_floor(bytes) >> block_shift : u64{1};
+    }();
+    if (d1_chunk_blocks > 1) {
+        const u64 arena_first = arena->cpu_addr >> block_shift;
+        const u64 arena_last = ((arena->cpu_addr + arena->size_bytes) >> block_shift) - 1;
+        first_block = std::max(arena_first, Common::AlignDown(first_block, d1_chunk_blocks));
+        last_block = std::min(arena_last, Common::AlignUp(last_block + 1, d1_chunk_blocks) - 1);
+    }
+    // D1: residency is never released, so a range found resident stays resident: remembered
+    // (direct-mapped by first block) and not searched again.
+    auto& d1_memo = d1_resident_memo[first_block % d1_resident_memo.size()];
+    if (d1_memo.first <= first_block && d1_memo.second >= last_block && d1_memo.second != 0) {
+        return;
+    }
     u32 resident_blocks{};
     IntervalList bind_ranges;
     resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
@@ -391,6 +524,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     });
 
     if (bind_ranges.Empty()) {
+        d1_memo = {first_block, last_block};
         return;
     }
 
@@ -460,6 +594,8 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
         for (auto& copy : copies) {
             memory->CopySparseMemory(copy.dstOffset, staging.mapped + copy.srcOffset, copy.size);
+            Vulkan::D1Undo::Instance().Patch(copy.dstOffset, staging.mapped + copy.srcOffset,
+                                             copy.size, Vulkan::D1Undo::Instance().ExecSeq());
             copy.srcOffset += staging.offset;
             copy.dstOffset -= arena->cpu_addr;
         }

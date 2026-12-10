@@ -82,7 +82,11 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <mutex>
+#include <set>
 #include <string>
+#include <tuple>
 
 #include <fmt/format.h>
 #include "common/d1_serials.h"
@@ -405,6 +409,112 @@ bool StackWalkGuard(void* context, void* /*fault_address*/) {
 }
 #endif
 
+// "Banned from patrols" in the Director (14 Nov). Access rules test unlock flags through 0x28CFB0
+// (obj, index: [plane + 4 + index] == 2) and 0x28CFE0 (plane, index: [plane + index] == 2); the
+// Crucible's ban was flag 3874 set (notes/ps4-56578-blockers-2026-10-14.md). D1_FLAG_PROBE=1 (off
+// unless set) logs each distinct (flag, value, caller) once, so the run shows which flags the
+// patrol node reads when it is selected. 0x28CFD4 is 0x28CFB0's tail (`add rsp,8; pop rbx`): al =
+// the answer, bx = the index; 0x28CFE0's entry (`xor al,al; cmp si,0x1FFF`) reads the byte itself.
+constexpr u64 FlagTail = 0x28CFD4;
+constexpr std::array<u8, 5> FlagTailSpan = {0x48, 0x83, 0xC4, 0x08, 0x5B};
+constexpr u64 FlagBare = 0x28CFE0;
+constexpr std::array<u8, 7> FlagBareSpan = {0x30, 0xC0, 0x66, 0x81, 0xFE, 0xFF, 0x1F};
+std::mutex g_flag_mutex;
+std::set<std::tuple<u32, u32, u64>> g_flag_seen;
+
+// D1_FLAG_TRACE_FILE: when this file appears it is deleted and, for 3 s, every flag read is logged
+// (repeats included), so a single click in a menu shows exactly the checks it runs.
+std::chrono::steady_clock::time_point g_flag_trace_until{}, g_flag_trace_poll{};
+u32 g_flag_trace_lines = 0;
+
+bool FlagTraceActive() {
+    static const char* file = std::getenv("D1_FLAG_TRACE_FILE");
+    if (file == nullptr || *file == '\0') {
+        return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= g_flag_trace_poll) {
+        g_flag_trace_poll = now + std::chrono::milliseconds(250);
+        std::error_code ec;
+        if (std::filesystem::exists(file, ec)) {
+            std::filesystem::remove(file, ec);
+            // D1: D1_FLAG_TRACE_SECS sets the window (default 3 s).
+            static const int secs = [] {
+                const char* v = std::getenv("D1_FLAG_TRACE_SECS");
+                const int n = v != nullptr ? std::atoi(v) : 0;
+                return n > 0 ? n : 3;
+            }();
+            g_flag_trace_until = now + std::chrono::seconds(secs);
+            g_flag_trace_lines = 0;
+            LOG_INFO(Core, "D1 flag trace: on");
+        }
+    }
+    return now < g_flag_trace_until;
+}
+
+void LogFlag(u32 index, u32 value, u64 caller) {
+    const u64 base = MemoryPatcher::g_eboot_address;
+    caller = caller >= base ? caller - base : caller;
+    std::lock_guard lock(g_flag_mutex);
+    if (FlagTraceActive()) {
+        if (g_flag_trace_lines++ < 20000) {
+            LOG_INFO(Core, "D1 flag trace: flag {} = {} (caller {:#x})", index, value, caller);
+        }
+        return;
+    }
+    if (g_flag_seen.size() < 6000 && g_flag_seen.insert({index, value, caller}).second) {
+        LOG_INFO(Core, "D1 flag probe: flag {} = {} (caller {:#x})", index, value, caller);
+    }
+}
+
+void PS4_SYSV_ABI OnFlagTail(D1DetourRegisters* regs, u64) {
+    // rbp is 0x28CFB0's own frame: [rbp+8] is its return address.
+    const u64 ret = regs->rbp ? reinterpret_cast<const u64*>(regs->rbp)[1] : 0;
+    LogFlag(static_cast<u32>(regs->rbx & 0xFFFF), (regs->rax & 0xFF) ? 2u : 0u, ret);
+}
+
+void PS4_SYSV_ABI OnFlagBare(D1DetourRegisters* regs, u64) {
+    const u32 index = static_cast<u32>(regs->rsi & 0xFFFF);
+    if (index > 0x1FFF || regs->rdi == 0) {
+        return;
+    }
+    const u8 value = reinterpret_cast<const u8*>(regs->rdi)[index];
+    // A leaf with no frame: rbp is the caller's, [rbp+8] the caller's own return address.
+    const u64 ret = regs->rbp ? reinterpret_cast<const u64*>(regs->rbp)[1] : 0;
+    LogFlag(index, value, ret);
+}
+
+// 0x28E530 evaluates one requirement (ctx, req) and is the only route the 68 requirement sites
+// take; 0x28E54A is its `test eax,eax; setne al` after the expression walk. While a flag trace
+// runs, each result is logged with the site that asked, so a failing requirement shows the flag
+// reads just above it.
+constexpr u64 RequirementResult = 0x28E54A;
+constexpr std::array<u8, 5> RequirementResultSpan = {0x85, 0xC0, 0x0F, 0x95, 0xC0};
+
+void PS4_SYSV_ABI OnRequirementResult(D1DetourRegisters* regs, u64) {
+    std::lock_guard lock(g_flag_mutex);
+    if (!FlagTraceActive() || g_flag_trace_lines++ >= 20000) {
+        return;
+    }
+    const u64 base = MemoryPatcher::g_eboot_address;
+    u64 ret = regs->rbp ? reinterpret_cast<const u64*>(regs->rbp)[1] : 0;
+    ret = ret >= base ? ret - base : ret;
+    LOG_INFO(Core, "D1 flag trace: requirement {} (site {:#x}, req {:#x})",
+             (regs->rax & 0xFFFFFFFF) ? "met" : "NOT MET", ret, regs->rbx);
+}
+
+void InstallFlagProbe() {
+    // D1: diagnostic, off unless D1_FLAG_PROBE=1 (two hooks on every unlock-flag read).
+    const char* v = std::getenv("D1_FLAG_PROBE");
+    if (v == nullptr || std::strcmp(v, "1") != 0) {
+        return;
+    }
+    const bool a = InstallD1Detour(FlagTail, FlagTailSpan, OnFlagTail);
+    const bool b = InstallD1Detour(FlagBare, FlagBareSpan, OnFlagBare);
+    const bool c = InstallD1Detour(RequirementResult, RequirementResultSpan, OnRequirementResult);
+    LOG_INFO(Core, "D1 flag probe: {} of 3 sites listening", int(a) + int(b) + int(c));
+}
+
 } // namespace
 
 void InstallStackWalkGuard() {
@@ -428,6 +538,7 @@ void Install() {
         return;
     }
     InstallStackWalkGuard();
+    InstallFlagProbe();
     if (const char* v = std::getenv("D1_HITCH_HALT"); v != nullptr && *v != '\0') {
         g_skip_halt = std::strcmp(v, "0") == 0;
         const auto* next = reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address +

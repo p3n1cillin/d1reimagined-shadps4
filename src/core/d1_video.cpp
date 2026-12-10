@@ -288,6 +288,11 @@ const u8* CameraSettings() {
 // camera's value: the previous ratio is kept, so dividing it by the default cannot compound.
 constexpr float DegToRad = 0.017453292f; // 0x1638474, what the getter multiplies the override by
 float last_written = -1.0f, last_ratio = 1.0f;
+// D1: the game's default FOV as last read. A frame whose camera settings fail the readability
+// check used to skip the update, so the override kept the unzoomed value and the scope did not
+// zoom; that frame now uses this value instead (the default changes only with the settings).
+float last_default = 0.0f;
+bool settings_miss_logged = false;
 int jumps_logged = 0;
 int unflagged = 0;
 bool fov_detour = false;
@@ -304,11 +309,25 @@ void PS4_SYSV_ABI ScaleFirstPersonFov(D1DetourRegisters* regs, u64) {
     if (view != 0 && (reinterpret_cast<const u8*>(view)[1] & 0x80) != 0) {
         flagged = true;
         const u8* settings = CameraSettings();
-        if (settings == nullptr) {
-            return;
+        if (settings != nullptr) {
+            def = *reinterpret_cast<const float*>(settings + 0x18);
+            if (std::isfinite(def) && def > 0.0f) {
+                last_default = def;
+            }
+        } else {
+            if (!settings_miss_logged) {
+                settings_miss_logged = true;
+                LOG_INFO(Lib_VideoOut,
+                         "D1 video: camera settings unreadable; FOV zoom uses the "
+                         "last default ({} rad)",
+                         last_default);
+            }
+            if (last_default <= 0.0f) {
+                return;
+            }
+            def = last_default;
         }
         v = *reinterpret_cast<const float*>(view + 0x30);
-        def = *reinterpret_cast<const float*>(settings + 0x18);
         own = std::abs(v - last_written) <= std::max(1e-5f, last_written * 1e-4f);
         if (!own && std::isfinite(v) && v > 0.0f && std::isfinite(def) && def > 0.0f) {
             ratio = std::clamp(v / def, 0.05f, 2.0f);
@@ -956,6 +975,21 @@ void Draw() {
             ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "%s", error.c_str());
         } else {
             ImGui::TextDisabled("Changes save as you make them.");
+        }
+        // D1: Exit game. A second click within 3 s confirms; it sends the same quit event as
+        // closing the window, so the emulator shuts down the usual way.
+        static double exit_armed_until = 0.0;
+        const bool exit_armed = ImGui::GetTime() < exit_armed_until;
+        ImGui::SameLine(ImGui::GetContentRegionMax().x - 110.0f - 8.0f - 130.0f);
+        if (ImGui::Button(exit_armed ? "Click to confirm" : "Exit game", ImVec2(130, 0))) {
+            if (exit_armed) {
+                SDL_Event quit{};
+                quit.type = SDL_EVENT_QUIT;
+                SDL_PushEvent(&quit);
+                exit_armed_until = 0.0;
+            } else {
+                exit_armed_until = ImGui::GetTime() + 3.0;
+            }
         }
         ImGui::SameLine(ImGui::GetContentRegionMax().x - 110.0f);
         if (ImGui::Button("Close  (F10)", ImVec2(110, 0))) {

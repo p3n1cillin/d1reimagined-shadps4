@@ -1038,4 +1038,8 @@ void SetLookSettings(const LookSettings& settings) {
     g_invert_y.store(settings.invert_y);
 }
 
+bool HidesHostPointer() {
+    return g_absolute && CursorActive();
+}
+
 } // namespace Core::D1NativeMouse

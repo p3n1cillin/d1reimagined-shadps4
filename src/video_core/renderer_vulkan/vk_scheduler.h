@@ -3,9 +3,13 @@
 
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
+#include <memory>
 #include <mutex>
+#include <span>
 #include <thread>
 #include <queue>
 
@@ -14,6 +18,7 @@
 #include "video_core/amdgpu/regs_color.h"
 #include "video_core/amdgpu/regs_primitive.h"
 #include "video_core/renderer_vulkan/d1_draw_perf.h"
+#include "video_core/renderer_vulkan/d1_recorder.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 #include "video_core/renderer_vulkan/vk_semaphore.h"
 #include "vulkan/vulkan.hpp"
@@ -94,7 +99,9 @@ struct StencilOps {
                depth_fail_op == other.depth_fail_op && compare_op == other.compare_op;
     }
 };
-struct DynamicState {
+/// D1 (D1_GPU_THREADS): the dynamic state's values and dirty flags, without the bind filters, so
+/// a draw can hand a copy to the recording thread.
+struct DynamicValues {
     struct {
         bool viewports : 1;
         bool scissors : 1;
@@ -166,6 +173,67 @@ struct DynamicState {
     float line_width{};
     bool feedback_loop_enabled{};
 
+    /// Records the dirty state into `cmdbuf` (a vk::CommandBuffer, or D1NullCmd to only clear the
+    /// flags the same way) and clears the flags it recorded.
+    template <typename Cmd>
+    void CommitTo(const Instance& instance, const Cmd& cmdbuf);
+
+    bool AnyDirty() const {
+        std::array<std::byte, sizeof(dirty_state)> bytes;
+        std::memcpy(bytes.data(), &dirty_state, sizeof(dirty_state));
+        return std::ranges::any_of(bytes, [](std::byte b) { return b != std::byte{0}; });
+    }
+};
+
+/// D1 (D1_GPU_THREADS): takes every command DynamicValues::CommitTo can record and records none.
+struct D1NullCmd {
+    template <typename... Args>
+    void setViewportWithCount(Args&&...) const {}
+    template <typename... Args>
+    void setScissorWithCount(Args&&...) const {}
+    template <typename... Args>
+    void setDepthTestEnable(Args&&...) const {}
+    template <typename... Args>
+    void setDepthWriteEnable(Args&&...) const {}
+    template <typename... Args>
+    void setDepthCompareOp(Args&&...) const {}
+    template <typename... Args>
+    void setDepthBoundsTestEnable(Args&&...) const {}
+    template <typename... Args>
+    void setDepthBounds(Args&&...) const {}
+    template <typename... Args>
+    void setDepthBiasEnable(Args&&...) const {}
+    template <typename... Args>
+    void setDepthBias(Args&&...) const {}
+    template <typename... Args>
+    void setStencilTestEnable(Args&&...) const {}
+    template <typename... Args>
+    void setStencilOp(Args&&...) const {}
+    template <typename... Args>
+    void setStencilReference(Args&&...) const {}
+    template <typename... Args>
+    void setStencilWriteMask(Args&&...) const {}
+    template <typename... Args>
+    void setStencilCompareMask(Args&&...) const {}
+    template <typename... Args>
+    void setPrimitiveRestartEnable(Args&&...) const {}
+    template <typename... Args>
+    void setRasterizerDiscardEnable(Args&&...) const {}
+    template <typename... Args>
+    void setCullMode(Args&&...) const {}
+    template <typename... Args>
+    void setFrontFace(Args&&...) const {}
+    template <typename... Args>
+    void setBlendConstants(Args&&...) const {}
+    template <typename... Args>
+    void setColorWriteMaskEXT(Args&&...) const {}
+    template <typename... Args>
+    void setLineWidth(Args&&...) const {}
+    template <typename... Args>
+    void setAttachmentFeedbackLoopEnableEXT(Args&&...) const {}
+};
+
+struct DynamicState : DynamicValues {
     /// D1 (D1_DRAW_FAST): what the current command buffer already has bound, so that a bind which
     /// repeats it is not recorded again. Forgotten with the dynamic state: on a new command buffer,
     /// and after host passes bind their own pipelines (blit helper).
@@ -178,8 +246,10 @@ struct DynamicState {
             vertex_attributes;
         D1DrawPerf::LastList<D1DrawPerf::VertexBufferBind, MaxVertexInputs> vertex_buffers;
         D1DrawPerf::LastValue<D1DrawPerf::IndexBufferBind> index_buffer;
+        u64 epoch = 0; ///< D1_GEOMETRY_MEMO: counts the invalidations
 
         void Invalidate() {
+            ++epoch;
             graphics_pipeline.Invalidate();
             vertex_bindings.Invalidate();
             vertex_attributes.Invalidate();
@@ -189,13 +259,25 @@ struct DynamicState {
     } d1_binds;
 
     /// Commits the dynamic state to the provided command buffer.
-    void Commit(const Instance& instance, const vk::CommandBuffer& cmdbuf);
+    void Commit(const Instance& instance, const vk::CommandBuffer& cmdbuf) {
+        CommitTo(instance, cmdbuf);
+    }
 
     /// Invalidates all dynamic state to be flushed into the next command buffer.
     void Invalidate() {
         std::memset(&dirty_state, 0xFF, sizeof(dirty_state));
         d1_binds.Invalidate();
+        if (d1_also) {
+            d1_also->Invalidate(); // D1_DEFER_DYNAMIC_STATE: the recording thread's copy
+        }
     }
+
+    /// D1_DEFER_DYNAMIC_STATE: every value is sent again on the next commit.
+    void D1MarkAllDirty() {
+        std::memset(&dirty_state, 0xFF, sizeof(dirty_state));
+    }
+
+    DynamicState* d1_also{}; ///< invalidated with this one
 
     void SetViewports(const Viewports& viewports_) {
         if (!std::ranges::equal(viewports, viewports_)) {
@@ -429,9 +511,50 @@ public:
         return dynamic_state;
     }
 
-    /// Returns the current command buffer.
+    /// D1_DEFER_DYNAMIC_STATE: the dynamic state the recording thread computes and records.
+    DynamicState& D1RecDynamicState() {
+        return d1_rec_dynamic_state;
+    }
+
+    /// Returns the current command buffer. D1_GPU_THREADS: first waits until the recording thread
+    /// has recorded everything queued, and records directly until the next draw starts.
     vk::CommandBuffer CommandBuffer() const {
+        D1Sync();
         return sessions.back().primary;
+    }
+
+    /// D1_GPU_THREADS: from here until something takes CommandBuffer(), the draw path's commands
+    /// (D1Cmd) go to the recording thread. Only the rasterizer's draws call this.
+    void D1BeginDeferred();
+
+    /// D1_DRAW_STATS=2: counts the callers that made the recording thread be waited for and
+    /// logs the most frequent every 5 s (image offsets, as D1_GPU_PROFILE).
+    static void D1NoteWait();
+
+    /// D1_GPU_THREADS: the recorder while commands are being deferred, else null.
+    /// D1_GPU_THREADS: the recording thread's queue, null before the first draw.
+    D1Rec::Recorder* D1RecorderOrNull() const {
+        return d1_recorder.get();
+    }
+
+    D1Rec::Recorder* D1Deferring() const {
+        return d1_deferring ? d1_recorder.get() : nullptr;
+    }
+
+    /// D1_GPU_THREADS: the command buffer queued commands are recorded into (no sync).
+    vk::CommandBuffer D1Primary() const {
+        return sessions.back().primary;
+    }
+
+    /// D1_GPU_THREADS: waits for the recording thread and stops deferring.
+    void D1Sync() const {
+        if (d1_recorder) {
+            d1_deferring = false;
+            if (d1_recorder->Sync()) {
+                D1DrawPerf::Count(D1DrawPerf::Counter::RecorderWaits);
+                D1NoteWait();
+            }
+        }
     }
 
     /// Returns the current command buffer tick.
@@ -484,6 +607,10 @@ private:
     Semaphore work_semaphore;
     CommandPool command_pool;
     DynamicState dynamic_state;
+    DynamicState d1_rec_dynamic_state; ///< D1_DEFER_DYNAMIC_STATE
+
+public:
+    u64 d1_pass_draws = 0; ///< D1_FRAME_TRACE: draws in the current render pass
     SessionFunc on_session{};
     SubmitFunc on_submit{};
     struct Session {
@@ -506,6 +633,107 @@ private:
     RenderState render_state;
     bool is_rendering = false;
     tracy::VkCtxScope* profiler_scope{};
+    std::unique_ptr<D1Rec::Recorder> d1_recorder; ///< D1_GPU_THREADS, made by the first draw
+    mutable bool d1_deferring = false;
+};
+
+/// D1_GPU_THREADS: the draw path's Vulkan commands. While the scheduler defers, each one is copied
+/// into the recording thread's queue (pointers included: the copy owns its arrays); otherwise it is
+/// recorded directly. The methods mirror vk::CommandBuffer's.
+class D1Cmd {
+public:
+    explicit D1Cmd(const Scheduler& scheduler_) : scheduler{scheduler_} {}
+
+    void bindPipeline(vk::PipelineBindPoint bind_point, vk::Pipeline pipeline) const {
+        if (!Push([=](vk::CommandBuffer c) { c.bindPipeline(bind_point, pipeline); })) {
+            scheduler.CommandBuffer().bindPipeline(bind_point, pipeline);
+        }
+    }
+
+    void bindIndexBuffer(vk::Buffer buffer, vk::DeviceSize offset, vk::IndexType type) const {
+        if (!Push([=](vk::CommandBuffer c) { c.bindIndexBuffer(buffer, offset, type); })) {
+            scheduler.CommandBuffer().bindIndexBuffer(buffer, offset, type);
+        }
+    }
+
+    void draw(u32 vertices, u32 instances, u32 first_vertex, u32 first_instance) const {
+        if (!Push([=](vk::CommandBuffer c) {
+                c.draw(vertices, instances, first_vertex, first_instance);
+            })) {
+            scheduler.CommandBuffer().draw(vertices, instances, first_vertex, first_instance);
+        }
+    }
+
+    void drawIndexed(u32 indices, u32 instances, u32 first_index, s32 vertex_offset,
+                     u32 first_instance) const {
+        if (!Push([=](vk::CommandBuffer c) {
+                c.drawIndexed(indices, instances, first_index, vertex_offset, first_instance);
+            })) {
+            scheduler.CommandBuffer().drawIndexed(indices, instances, first_index, vertex_offset,
+                                                  first_instance);
+        }
+    }
+
+    void beginQuery(vk::QueryPool pool, u32 query, vk::QueryControlFlags flags) const {
+        if (!Push([=](vk::CommandBuffer c) { c.beginQuery(pool, query, flags); })) {
+            scheduler.CommandBuffer().beginQuery(pool, query, flags);
+        }
+    }
+
+    void endQuery(vk::QueryPool pool, u32 query) const {
+        if (!Push([=](vk::CommandBuffer c) { c.endQuery(pool, query); })) {
+            scheduler.CommandBuffer().endQuery(pool, query);
+        }
+    }
+
+    void pushConstants(vk::PipelineLayout layout, vk::ShaderStageFlags stages, u32 offset, u32 size,
+                       const void* data) const;
+    void pushDescriptorSetKHR(vk::PipelineBindPoint bind_point, vk::PipelineLayout layout, u32 set,
+                              std::span<const vk::WriteDescriptorSet> writes) const;
+    void setVertexInputEXT(
+        std::span<const vk::VertexInputBindingDescription2EXT> bindings,
+        std::span<const vk::VertexInputAttributeDescription2EXT> attributes) const;
+    void bindVertexBuffers(u32 first, u32 count, const vk::Buffer* buffers,
+                           const vk::DeviceSize* offsets) const;
+    void bindVertexBuffers2(u32 first, u32 count, const vk::Buffer* buffers,
+                            const vk::DeviceSize* offsets, const vk::DeviceSize* sizes,
+                            const vk::DeviceSize* strides) const;
+    void pipelineBarrier2(const vk::DependencyInfo& info) const;
+    /// DynamicState::Commit: the recording thread gets a copy of the dirty values.
+    void commitDynamicState(const Instance& instance, DynamicState& state) const;
+
+    /// D1_DEFER_TRANSFERS: `fn(command buffer)` is queued when deferring, else run now on the
+    /// command buffer (which waits for the recording thread first).
+    template <typename F>
+    void Run(F&& fn) const {
+        if (scheduler.D1Deferring()) {
+            Push(std::forward<F>(fn));
+            return;
+        }
+        fn(scheduler.CommandBuffer());
+    }
+
+    /// Queues `fn(command buffer)` when deferring; returns false (nothing queued) otherwise.
+    template <typename F>
+    bool Push(F&& fn) const {
+        D1Rec::Recorder* rec = scheduler.D1Deferring();
+        if (!rec) {
+            return false;
+        }
+        struct Command {
+            vk::CommandBuffer cmdbuf;
+            std::decay_t<F> fn;
+            void operator()() {
+                fn(cmdbuf);
+            }
+        };
+        rec->Emit<Command>(scheduler.D1Primary(), std::forward<F>(fn));
+        rec->Publish();
+        return true;
+    }
+
+private:
+    const Scheduler& scheduler;
 };
 
 } // namespace Vulkan

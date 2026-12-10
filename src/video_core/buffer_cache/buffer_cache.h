@@ -5,6 +5,7 @@
 
 #include <deque>
 #include <boost/container/small_vector.hpp>
+#include <tsl/robin_set.h>
 
 #include "common/enum.h"
 #include "common/interval_set.h"
@@ -43,6 +44,7 @@ enum class ObtainBufferFlags {
     IsTexelBuffer = 1 << 1,
     IgnoreStreamBuffer = 1 << 2,
     InvalidateTextureCache = 1 << 3,
+    D1ForceArena = 1 << 4, ///< D1_GEOMETRY_ARENA: never the stream buffer
 };
 DECLARE_ENUM_FLAG_OPERATORS(ObtainBufferFlags)
 
@@ -80,6 +82,10 @@ public:
     }
 
     /// Retrieves the stream buffer.
+    /// D1_GEOMETRY_MEMO: unchanged while no memory was marked CPU-modified and no arena was
+    /// made: a range D1ObtainGeometry bound in place is then still valid where it lies.
+    [[nodiscard]] u64 D1GeometryEpoch() const noexcept;
+
     [[nodiscard]] StreamBuffer& GetStreamBuffer() noexcept {
         return stream_buffer;
     }
@@ -108,6 +114,10 @@ public:
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBuffer(
         VAddr device_addr, u32 size, ObtainBufferFlags flags = ObtainBufferFlags::None);
 
+    /// D1_GEOMETRY_ARENA: ObtainBuffer for vertex and index data that is read where it lies in the
+    /// arena once uploaded, instead of being copied into the stream buffer for every draw.
+    [[nodiscard]] std::pair<const Buffer*, u64> D1ObtainGeometry(VAddr device_addr, u32 size);
+
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
 
@@ -126,7 +136,19 @@ public:
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
 
+    /// D1_CONST_SYNC_RANGE: whether a stream copy the recording thread has not made yet reads
+    /// guest memory in [addr, addr + size). Called on the thread that queues them.
+    bool D1CopiesPending(VAddr addr, u64 size);
+
 private:
+    struct D1PendingCopy {
+        u64 end; ///< recorder ring position after the copy
+        VAddr addr;
+        u32 size;
+    };
+    std::deque<D1PendingCopy> d1_pending_copies; ///< D1_RECORD_COPIES, oldest first
+    void D1RetireCopies();
+
     struct ArenaBinds {
         const Buffer* arena;
         boost::container::small_vector<vk::SparseMemoryBind, 32> binds;
@@ -185,6 +207,13 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+
+    /// D1_GEOMETRY_ARENA: 4 KB guest pages of geometry uploaded into the arena (bound from there
+    /// while the CPU leaves them alone), and pages the CPU rewrote afterwards (copied per draw).
+    std::array<std::pair<u64, u64>, 256> d1_resident_memo{}; ///< resident block ranges
+    tsl::robin_set<u64> d1_arena_pages;
+    u64 d1_arena_epoch = 0; ///< D1_GEOMETRY_MEMO: arenas made or merged
+    tsl::robin_set<u64> d1_dynamic_pages;
 
     u32 arena_memory_type_index{};
     u32 block_size{};

@@ -101,6 +101,9 @@ void EmulateGyro(GameController* controller, u32 interval) {
 void EmulateTouchpad(GameController* controller, u32 interval) {
     float x, y;
     SDL_MouseButtonFlags mouse_buttons = SDL_GetMouseState(&x, &y);
+    if (!(SDL_GetWindowFlags(g_window->GetSDLWindow()) & SDL_WINDOW_INPUT_FOCUS)) {
+        mouse_buttons = 0; // D1: the pointer outside the focused game window touches nothing
+    }
     controller->SetTouchpadState(0, (mouse_buttons & SDL_BUTTON_LMASK) != 0,
                                  std::clamp(x / g_window->GetWidth(), 0.0f, 1.0f),
                                  std::clamp(y / g_window->GetHeight(), 0.0f, 1.0f));

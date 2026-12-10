@@ -246,6 +246,7 @@ void WindowSDL::WaitEvent() {
         return;
     }
 
+    Core::D1NativeMouse::OnHostEvent(event); // D1
     if (event.type == SDL_EVENT_MOUSE_MOTION) {
         Core::D1NativeMouse::OnHostMouseMotion(event.motion.xrel, event.motion.yrel); // D1
     }

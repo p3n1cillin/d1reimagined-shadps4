@@ -19,6 +19,7 @@
 #include "common/signal_context.h"
 #include "common/singleton.h"
 #include "core/cpu_patches.h" // Windows static guest red-zone protection
+#include "core/d1_playtrace.h"
 #include "core/libraries/kernel/kernel.h"
 #include "core/libraries/kernel/threads/exception.h"
 #include "core/libraries/kernel/threads/pthread.h"
@@ -565,6 +566,7 @@ static LONG WINAPI SignalHandler(EXCEPTION_POINTERS* pExp) noexcept {
         // path removes its SIGILL handler, then executes ud2); on the console the process ends.
         const bool guest_ud2 = g_curthread != nullptr && code == EXCEPTION_ILLEGAL_INSTRUCTION &&
                                address != nullptr && std::memcmp(address, "\x0F\x0B", 2) == 0;
+        D1PlayTrace::NoteCrash(static_cast<std::uint32_t>(code), address); // D1
         D1WriteCrashFile(code, address, pExp, guest_context);
         LOG_CRITICAL(Debug, "Unhandled Exception code {:#x} at {}{}", code, address,
                      guest_ud2 ? " (the guest's own fatal-error ud2: it ended itself)" : "");

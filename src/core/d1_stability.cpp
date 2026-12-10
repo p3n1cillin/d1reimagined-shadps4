@@ -40,6 +40,14 @@
 //                              0xD234D (edx = 0xC0000000 | [rbp-80], the cleared-slot value), which
 //                              merges at 0xD2359. Otherwise the load runs and continues at 0xD2359.
 //                            One knob for both sites. Set 0 to keep the crashes.
+//   D1_STALE_NODE_GUARD=0    default on for 56578: the per-frame cull loop (caller 0x4D2DD1) calls
+//                            0x935310, which loads rax=[rdi+0x20] and r15=[rdi+0x30] and reads a
+//                            flag byte at +0x28 of each node (`mov cl,[rax+0x28]` at 0x935322,
+//                            `cmp byte [r15+0x28],1` at 0x935341). After repeated slice-set changes
+//                            a node can dangle (seen: rax = 0x15ffacdb1, unreadable). When the 0x30
+//                            bytes at the pointer are not readable, it is replaced by a zeroed
+//                            sink, so the flag is not 1 and the code takes its own "no node" path.
+//                            Set 0 to keep the crash.
 // Unset D1_HITCH_HALT: no hitch detour; the game halts as on the console.
 
 #include <array>
@@ -110,6 +118,18 @@ constexpr std::array<u8, 15> HandleSlotObjNext = {
     0x8B, 0x5D, 0xA4,             // mov ebx, [rbp-92]
 };
 
+constexpr u64 StaleNodeFirst = 0x935322;
+constexpr u64 StaleNodeSecond = 0x935341;
+constexpr std::array<u8, 5> StaleNodeFirstSpan = {0x8A, 0x48, 0x28, 0x31,
+                                                  0xDB}; // mov cl,[rax+0x28]; xor ebx,ebx
+constexpr std::array<u8, 8> StaleNodeFirstNext = {0x80, 0xF9, 0x01, 0xBF,
+                                                  0x00, 0x00, 0x00, 0x00}; // cmp cl,1; mov edi,0
+constexpr std::array<u8, 5> StaleNodeSecondSpan = {0x41, 0x80, 0x7F, 0x28,
+                                                   0x01}; // cmp byte [r15+0x28],1
+constexpr std::array<u8, 8> StaleNodeSecondNext = {0x75, 0x08, 0x49, 0x0F,
+                                                   0xBE, 0x5F, 0x20, 0x4C}; // jne +8; movsx rbx,..
+constexpr size_t StaleNodeBytes = 0x30;
+
 bool g_skip_halt = false;
 alignas(16) std::array<u8, EntrySize> g_quiet_entry{}; // e+1 clear: the report-only branch
 alignas(16) std::array<u8, 32> g_sparrow_sink{};       // D1: safe write target when r13 == 0
@@ -117,6 +137,8 @@ std::atomic<int> g_sparrow_logs{0};
 std::atomic<int> g_entity_bucket_logs{0};
 std::atomic<int> g_handle_slot_loop_logs{0};
 std::atomic<int> g_handle_slot_obj_logs{0};
+alignas(16) std::array<u8, 0x40> g_stale_node_sink{}; // D1: zeroed node, flag byte +0x28 != 1
+std::atomic<int> g_stale_node_logs{0};
 
 template <typename T>
 T Read(u64 address) {
@@ -163,6 +185,34 @@ void PS4_SYSV_ABI OnHandleSlotNull2(D1DetourRegisters*, u64) {
                           "no-object path");
     }
 }
+
+#ifdef _WIN32
+bool Readable(u64 address, size_t bytes);
+
+void PS4_SYSV_ABI OnStaleNodeFirst(D1DetourRegisters* regs, u64) {
+    if (Readable(regs->rax, StaleNodeBytes)) {
+        return;
+    }
+    if (g_stale_node_logs.load(std::memory_order_relaxed) < 5 &&
+        g_stale_node_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+        LOG_WARNING(Core, "D1 stale-node guard: unreadable node at eboot+0x935322 (rax={:#x})",
+                    regs->rax);
+    }
+    regs->rax = reinterpret_cast<u64>(g_stale_node_sink.data());
+}
+
+void PS4_SYSV_ABI OnStaleNodeSecond(D1DetourRegisters* regs, u64) {
+    if (Readable(regs->r15, StaleNodeBytes)) {
+        return;
+    }
+    if (g_stale_node_logs.load(std::memory_order_relaxed) < 5 &&
+        g_stale_node_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+        LOG_WARNING(Core, "D1 stale-node guard: unreadable node at eboot+0x935341 (r15={:#x})",
+                    regs->r15);
+    }
+    regs->r15 = reinterpret_cast<u64>(g_stale_node_sink.data());
+}
+#endif
 
 void PS4_SYSV_ABI OnHitch(D1DetourRegisters* regs, u64) {
     static u64 last_entry = 0;
@@ -321,6 +371,24 @@ void Install() {
                            "eboot+0x4cd7fa");
         }
     }
+#ifdef _WIN32
+    const char* ng = std::getenv("D1_STALE_NODE_GUARD");
+    if (ng == nullptr || std::strcmp(ng, "0") != 0) {
+        const auto* base = reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address);
+        if (std::memcmp(base + StaleNodeFirst + StaleNodeFirstSpan.size(),
+                        StaleNodeFirstNext.data(), StaleNodeFirstNext.size()) != 0 ||
+            std::memcmp(base + StaleNodeSecond + StaleNodeSecondSpan.size(),
+                        StaleNodeSecondNext.data(), StaleNodeSecondNext.size()) != 0 ||
+            !InstallD1Detour(StaleNodeFirst, StaleNodeFirstSpan, OnStaleNodeFirst, false) ||
+            !InstallD1Detour(StaleNodeSecond, StaleNodeSecondSpan, OnStaleNodeSecond, false)) {
+            LOG_ERROR(Core, "D1 stale-node guard: 56578 sites eboot+0x935322/0x935341 were not "
+                            "found; left alone");
+        } else {
+            LOG_INFO(Core, "D1 stale-node guard: unreadable nodes at eboot+0x935322 and "
+                           "eboot+0x935341 read a zeroed sink");
+        }
+    }
+#endif
     const char* hg = std::getenv("D1_HANDLE_SLOT_NULL_GUARD");
     if (hg == nullptr || std::strcmp(hg, "0") != 0) {
         const auto* loop_next = reinterpret_cast<const u8*>(

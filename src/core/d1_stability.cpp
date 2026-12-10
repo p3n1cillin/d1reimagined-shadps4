@@ -56,8 +56,9 @@
 //                            array offset points at unmapped memory (seen twice in orbit). When the
 //                            4 bytes are unreadable, the load reads the id 0xFFFFFFFF instead (the
 //                            invalid-handle value, which the function itself rejects on entry and
-//                            which the table never holds, so the unhook finds nothing and writes
-//                            nothing), and r8 (the count, used only by the loop test) is set to
+//                            so it should not be a key in the table: the unhook then finds and
+//                            writes nothing; reasoned, not proven), and r8 (the count, used only
+//                            by the loop test) is set to
 //                            r10+1 so the loop ends after that pass. Callee-saved registers and
 //                            the stack are untouched; the function returns by its own epilogue.
 //                            Set 0 to keep the crash.
@@ -160,7 +161,7 @@ std::atomic<int> g_handle_slot_loop_logs{0};
 std::atomic<int> g_handle_slot_obj_logs{0};
 alignas(16) std::array<u8, 0x40> g_stale_node_sink{}; // D1: zeroed node, flag byte +0x28 != 1
 std::atomic<int> g_stale_node_logs{0};
-alignas(16) u32 g_unhook_sink = 0xFFFFFFFF; // D1: the invalid handle, never in the hash table
+alignas(16) u32 g_unhook_sink = 0xFFFFFFFF; // D1: the invalid handle the function rejects on entry
 std::atomic<int> g_handle_unhook_logs{0};
 
 template <typename T>

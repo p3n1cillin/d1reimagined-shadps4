@@ -25,6 +25,21 @@
 //                            pending entity-bucket update loop, an unbacked bucket slot yields
 //                            rdi = 0; when null, skip the entry update (`0x4CD7EA..0x4CD7FA`) and
 //                            advance to the next loop item. Set 0 to keep the crash.
+//   D1_HANDLE_SLOT_NULL_GUARD=0
+//                            default on for 56578: two more users of the handle-to-slot lookup
+//                            (the family guarded at 0x4CD7EA) fault on a null page or object:
+//                            - eboot+0x336B67 (`and rcx,[rdi+rdx+8]`, per-entry loop
+//                              0x336B10..0x336C6B): rdi is the page pointer loaded at 0x336B4F.
+//                              When null, the entry is skipped by jumping to 0x336C60 (`add r14,12;
+//                              inc rbx; cmp rbx,[r13+8]; jl 0x336B10`), the loop increment. The
+//                              code had overwritten the loop index rbx at 0x336B42, so it is
+//                              restored from [rbp-80], as the game's own reload at 0x336C41 does.
+//                            - eboot+0xD2348 (`mov edx,[rcx+12]; jmp short 0xD2359`, function
+//                              0xD1EF0..0xD23D0): rcx is slot - (rel & mask), the object pointer.
+//                              When null, it takes the function's own "no bound object" path at
+//                              0xD234D (edx = 0xC0000000 | [rbp-80], the cleared-slot value), which
+//                              merges at 0xD2359. Otherwise the load runs and continues at 0xD2359.
+//                            One knob for both sites. Set 0 to keep the crashes.
 // Unset D1_HITCH_HALT: no hitch detour; the game halts as on the console.
 
 #include <array>
@@ -73,11 +88,35 @@ constexpr std::array<u8, 15> EntityBucketNext = {
     0x49, 0x83, 0xC5, 0x04,       // add r13, 4
 };
 
+constexpr u64 HandleSlotLoopSite = 0x336B67;
+constexpr u64 HandleSlotLoopSkip = 0x336C60;
+constexpr std::array<u8, 5> HandleSlotLoopSpan = {0x48, 0x23, 0x4C, 0x17,
+                                                  0x08}; // and rcx,[rdi+rdx+8]
+constexpr std::array<u8, 14> HandleSlotLoopNext = {
+    0x48, 0x01, 0xD7,             // add rdi, rdx
+    0x48, 0x29, 0xCF,             // sub rdi, rcx
+    0x48, 0x89, 0xFE,             // mov rsi, rdi
+    0xE8, 0x26, 0xA6, 0xE9, 0xFF, // call 0x1d11a0
+};
+
+constexpr u64 HandleSlotObjSite = 0xD2348;
+constexpr u64 HandleSlotObjSkip = 0xD234D;
+constexpr std::array<u8, 5> HandleSlotObjSpan = {0x8B, 0x51, 0x0C, 0xEB,
+                                                 0x0C}; // mov edx,[rcx+12]; jmp short 0xd2359
+constexpr std::array<u8, 15> HandleSlotObjNext = {
+    0xBA, 0x00, 0x00, 0x00, 0xC0, // mov edx, 0xC0000000
+    0x0B, 0x55, 0xB0,             // or edx, [rbp-80]
+    0x4C, 0x8B, 0x7D, 0xA8,       // mov r15, [rbp-88]
+    0x8B, 0x5D, 0xA4,             // mov ebx, [rbp-92]
+};
+
 bool g_skip_halt = false;
 alignas(16) std::array<u8, EntrySize> g_quiet_entry{}; // e+1 clear: the report-only branch
 alignas(16) std::array<u8, 32> g_sparrow_sink{};       // D1: safe write target when r13 == 0
 std::atomic<int> g_sparrow_logs{0};
 std::atomic<int> g_entity_bucket_logs{0};
+std::atomic<int> g_handle_slot_loop_logs{0};
+std::atomic<int> g_handle_slot_obj_logs{0};
 
 template <typename T>
 T Read(u64 address) {
@@ -105,6 +144,23 @@ void PS4_SYSV_ABI OnEntityBucketNull(D1DetourRegisters* regs, u64) {
             "D1 entity bucket guard: null bucket pointer at eboot+0x4cd7ea (rcx={:#x}, r12={}); "
             "skipping entry",
             regs->rcx, regs->r12);
+    }
+}
+
+void PS4_SYSV_ABI OnHandleSlotNull1(D1DetourRegisters* regs, u64) {
+    // The loop index was overwritten at 0x336b42 (rbx = &global); restore it as 0x336c41 does.
+    regs->rbx = Read<u64>(regs->rbp - 80);
+    if (g_handle_slot_loop_logs.load(std::memory_order_relaxed) < 5 &&
+        g_handle_slot_loop_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+        LOG_WARNING(Core, "D1 handle-slot guard: null page at eboot+0x336b67; skipping entry");
+    }
+}
+
+void PS4_SYSV_ABI OnHandleSlotNull2(D1DetourRegisters*, u64) {
+    if (g_handle_slot_obj_logs.load(std::memory_order_relaxed) < 5 &&
+        g_handle_slot_obj_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+        LOG_WARNING(Core, "D1 handle-slot guard: null object at eboot+0xd2348; taking the "
+                          "no-object path");
     }
 }
 
@@ -263,6 +319,31 @@ void Install() {
         } else {
             LOG_INFO(Core, "D1 entity bucket guard: null bucket reads at eboot+0x4cd7ea skip to "
                            "eboot+0x4cd7fa");
+        }
+    }
+    const char* hg = std::getenv("D1_HANDLE_SLOT_NULL_GUARD");
+    if (hg == nullptr || std::strcmp(hg, "0") != 0) {
+        const auto* loop_next = reinterpret_cast<const u8*>(
+            MemoryPatcher::g_eboot_address + HandleSlotLoopSite + HandleSlotLoopSpan.size());
+        if (std::memcmp(loop_next, HandleSlotLoopNext.data(), HandleSlotLoopNext.size()) != 0 ||
+            !InstallD1NullRdiSkip(HandleSlotLoopSite, HandleSlotLoopSpan, HandleSlotLoopSkip,
+                                  OnHandleSlotNull1)) {
+            LOG_ERROR(Core, "D1 handle-slot guard: 56578 loop site eboot+0x336b67 was not found; "
+                            "left alone");
+        } else {
+            LOG_INFO(Core, "D1 handle-slot guard: null pages at eboot+0x336b67 skip to "
+                           "eboot+0x336c60");
+        }
+        const auto* obj_next = reinterpret_cast<const u8*>(
+            MemoryPatcher::g_eboot_address + HandleSlotObjSite + HandleSlotObjSpan.size());
+        if (std::memcmp(obj_next, HandleSlotObjNext.data(), HandleSlotObjNext.size()) != 0 ||
+            !InstallD1NullRegSkip(HandleSlotObjSite, HandleSlotObjSpan, HandleSlotObjSkip,
+                                  D1NullGuardReg::Rcx, OnHandleSlotNull2)) {
+            LOG_ERROR(Core, "D1 handle-slot guard: 56578 object site eboot+0xd2348 was not "
+                            "found; left alone");
+        } else {
+            LOG_INFO(Core, "D1 handle-slot guard: null objects at eboot+0xd2348 take the "
+                           "path at eboot+0xd234d");
         }
     }
 }

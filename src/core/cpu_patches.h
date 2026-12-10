@@ -105,6 +105,15 @@ using D1DetourCallback = void(PS4_SYSV_ABI*)(D1DetourRegisters* regs, u64 site_v
 bool InstallD1Detour(u64 site_vaddr, std::span<const u8> span, D1DetourCallback callback,
                      bool callback_after = false);
 
+/// D1: the register a null-guard tests.
+enum class D1NullGuardReg { Rdi, Rcx };
+
+/// D1: like InstallD1NullRdiSkip but tests `reg`. The span may also end in a relative unconditional
+/// jmp (not relocated): the non-null path then runs the earlier span instructions and continues at
+/// that jmp's target.
+bool InstallD1NullRegSkip(u64 site_vaddr, std::span<const u8> span, u64 skip_to_vaddr,
+                          D1NullGuardReg reg, D1DetourCallback on_null = nullptr);
+
 /// D1: installs a fast null-rdi guard at `site_vaddr`. When `rdi == 0`, invokes `on_null` (if
 /// provided) with the guest registers and jumps to `skip_to_vaddr` instead of executing the guarded
 /// dereference/body; otherwise runs the relocated instructions at `site_vaddr` and continues.

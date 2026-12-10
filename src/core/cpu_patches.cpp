@@ -3138,7 +3138,8 @@ void EmitD1CallbackCall(Xbyak::CodeGenerator& g, D1DetourCallback callback, u64 
 
 bool DecodeDetourSpan(u64 site_vaddr, std::span<const u8> span, PatchModule*& module_out,
                       u8*& site_out, std::vector<DecodedCodeInstruction>& instructions_out,
-                      uintptr_t& after_out) {
+                      uintptr_t& after_out, bool allow_final_jmp = false,
+                      uintptr_t* final_jmp_target_out = nullptr) {
     if (MemoryPatcher::g_eboot_address == 0) {
         LOG_ERROR(Core, "D1 detour {:#x}: the main executable is not loaded", site_vaddr);
         return false;
@@ -3158,8 +3159,26 @@ bool DecodeDetourSpan(u64 site_vaddr, std::span<const u8> span, PatchModule*& mo
     instructions_out.clear();
     uintptr_t at = reinterpret_cast<uintptr_t>(site);
     size_t size = 0;
+    if (final_jmp_target_out != nullptr) {
+        *final_jmp_target_out = 0;
+    }
     while (size < std::max(NearJumpSize, span.size())) {
         auto decoded = DecodeCodeInstruction(at, reinterpret_cast<uintptr_t>(module->end));
+        // D1: a relative unconditional jmp may end the span when the caller opts in; it is not
+        // relocated, the caller continues at its target instead.
+        if (allow_final_jmp && decoded.instruction.length != 0 &&
+            decoded.instruction.mnemonic == ZYDIS_MNEMONIC_JMP &&
+            size + decoded.instruction.length >= std::max(NearJumpSize, span.size())) {
+            const uintptr_t target = GetRelativeTarget(decoded);
+            if (target != 0 && size + decoded.instruction.length == span.size()) {
+                if (final_jmp_target_out != nullptr) {
+                    *final_jmp_target_out = target;
+                }
+                size += decoded.instruction.length;
+                at += decoded.instruction.length;
+                break;
+            }
+        }
         if (decoded.instruction.length == 0 || IsControlFlowTerminator(decoded.instruction)) {
             LOG_ERROR(Core, "D1 detour {:#x}: cannot relocate the instruction at {:#x}", site_vaddr,
                       at - MemoryPatcher::g_eboot_address);
@@ -3224,19 +3243,21 @@ bool InstallD1Detour(u64 site_vaddr, std::span<const u8> span, D1DetourCallback 
     return true;
 }
 
-bool InstallD1NullRdiSkip(u64 site_vaddr, std::span<const u8> span, u64 skip_to_vaddr,
-                          D1DetourCallback on_null) {
+bool InstallD1NullRegSkip(u64 site_vaddr, std::span<const u8> span, u64 skip_to_vaddr,
+                          D1NullGuardReg reg, D1DetourCallback on_null) {
     PatchModule* module = nullptr;
     u8* site = nullptr;
     std::vector<DecodedCodeInstruction> instructions;
     uintptr_t at = 0;
-    if (!DecodeDetourSpan(site_vaddr, span, module, site, instructions, at)) {
+    uintptr_t final_jmp_target = 0;
+    if (!DecodeDetourSpan(site_vaddr, span, module, site, instructions, at, true,
+                          &final_jmp_target)) {
         return false;
     }
     const auto* skip_target =
         reinterpret_cast<const u8*>(MemoryPatcher::g_eboot_address + skip_to_vaddr);
     if (skip_target < module->start || skip_target >= module->end) {
-        LOG_ERROR(Core, "D1 null-rdi guard {:#x}: skip target {:#x} outside module", site_vaddr,
+        LOG_ERROR(Core, "D1 null-reg guard {:#x}: skip target {:#x} outside module", site_vaddr,
                   skip_to_vaddr);
         return false;
     }
@@ -3246,7 +3267,11 @@ bool InstallD1NullRdiSkip(u64 site_vaddr, std::span<const u8> span, u64 skip_to_
     const size_t start = g.getSize();
     try {
         Xbyak::Label normal_label;
-        g.test(rdi, rdi);
+        if (reg == D1NullGuardReg::Rcx) {
+            g.test(rcx, rcx);
+        } else {
+            g.test(rdi, rdi);
+        }
         g.jnz(normal_label, Xbyak::CodeGenerator::T_NEAR);
         if (on_null != nullptr) {
             EmitD1CallbackCall(g, on_null, site_vaddr);
@@ -3256,14 +3281,15 @@ bool InstallD1NullRdiSkip(u64 site_vaddr, std::span<const u8> span, u64 skip_to_
         for (const auto& decoded : instructions) {
             if (!EncodeRelocatedInstruction(decoded, g)) {
                 g.setSize(start);
-                LOG_ERROR(Core, "D1 null-rdi guard {:#x}: relocation refused", site_vaddr);
+                LOG_ERROR(Core, "D1 null-reg guard {:#x}: relocation refused", site_vaddr);
                 return false;
             }
         }
-        g.jmp(reinterpret_cast<void*>(at));
+        // D1: a span ending in a relative jmp continues at that jmp's target.
+        g.jmp(reinterpret_cast<void*>(final_jmp_target != 0 ? final_jmp_target : at));
     } catch (const Xbyak::Error& error) {
         g.setSize(start);
-        LOG_ERROR(Core, "D1 null-rdi guard {:#x}: trampoline: {}", site_vaddr, error.what());
+        LOG_ERROR(Core, "D1 null-reg guard {:#x}: trampoline: {}", site_vaddr, error.what());
         return false;
     }
     const auto* trampoline = g.getCode() + start;
@@ -3272,9 +3298,18 @@ bool InstallD1NullRdiSkip(u64 site_vaddr, std::span<const u8> span, u64 skip_to_
     patch.setSize(reinterpret_cast<uintptr_t>(site) - reinterpret_cast<uintptr_t>(patch.getCode()));
     patch.jmp(trampoline, Xbyak::CodeGenerator::LabelType::T_NEAR);
     patch.nop(size - NearJumpSize);
-    LOG_INFO(Core, "D1 null-rdi guard installed at {:#x} -> {:#x} ({} bytes relocated)", site_vaddr,
+    if (final_jmp_target != 0) {
+        LOG_INFO(Core, "D1 handle-slot guard: {:#x} continues at {:#x}", site_vaddr,
+                 final_jmp_target - MemoryPatcher::g_eboot_address);
+    }
+    LOG_INFO(Core, "D1 null-reg guard installed at {:#x} -> {:#x} ({} bytes relocated)", site_vaddr,
              skip_to_vaddr, size);
     return true;
+}
+
+bool InstallD1NullRdiSkip(u64 site_vaddr, std::span<const u8> span, u64 skip_to_vaddr,
+                          D1DetourCallback on_null) {
+    return InstallD1NullRegSkip(site_vaddr, span, skip_to_vaddr, D1NullGuardReg::Rdi, on_null);
 }
 
 } // namespace Core

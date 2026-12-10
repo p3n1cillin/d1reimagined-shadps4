@@ -22,6 +22,9 @@ u32 AppliedRate();
 /// Called once per presented frame (the uncapped mode follows the presented rate).
 void NoteFlip();
 
+/// The presented frames so far (the play trace's frame counter).
+u64 FlipCount();
+
 // D1: live request from the in-game Video panel; Install starts the single writer.
 void SetRate(int fps);
 

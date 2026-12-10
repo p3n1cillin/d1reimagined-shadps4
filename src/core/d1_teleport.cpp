@@ -17,6 +17,7 @@
 #include "common/logging/log.h"
 #include "common/memory_patcher.h"
 #include "common/types.h"
+#include "core/d1_playtrace.h"
 #include "core/d1_teleport.h"
 
 #ifdef _WIN32
@@ -237,11 +238,60 @@ std::string Perform(float metres) {
 
 } // namespace
 
+bool ReadPlayer(float pos[3], float* yaw) {
+    if (yaw != nullptr) {
+        *yaw = std::nanf("");
+    }
+    const u64 base = MemoryPatcher::g_eboot_address;
+    u64 pool, player;
+    if (base == 0 || !Read(base + PlayerPool, pool) || !Read(pool + 8, player) || player == 0) {
+        return false;
+    }
+    u32 uh;
+    u64 unit;
+    if (!Read(player + 0x644, uh) || uh == 0 || uh == 0xFFFFFFFF || !Object(base, uh, unit)) {
+        return false;
+    }
+    float facing;
+    if (yaw != nullptr && Facing(unit, facing)) {
+        *yaw = facing;
+    }
+    u32 th;
+    u64 tbase, handles, PE, ents, RB;
+    u32 tstride, peh, pe_owner;
+    u8 pe_flag;
+    s32 idx, count;
+    if (!Read(unit + 0x2C, th) || !Read(base + TransformBase, tbase) ||
+        !Read(base + TransformStride, tstride) || tbase == 0 || tstride == 0 || tstride > 0x1000 ||
+        !Read(base + BodyHandles, handles) || handles == 0 ||
+        !Read(handles + static_cast<u64>(th & 0x1FFF) * 4, peh) || peh == 0xFFFFFFFF ||
+        !Object(base, peh, PE) || !Read(PE + 0x2C, pe_owner) || pe_owner != th ||
+        !Read(PE + 0x220, pe_flag) || pe_flag != 0 || !Read(PE + 0x180, ents) ||
+        !Read(PE + 0x1F0, idx) || !Read(PE + 0x188, count) || ents == 0 || idx < 0 ||
+        idx >= count || !Read(ents + 0x20 + static_cast<u64>(idx) * 0x40, RB) || RB == 0) {
+        return false;
+    }
+    Vec3 v;
+    if (!ReadVec3(RB + 0x1C0, v)) {
+        return false;
+    }
+    pos[0] = v.x;
+    pos[1] = v.y;
+    pos[2] = v.z;
+    return true;
+}
+
 void Press() {
     const std::string result = Perform(distance.load());
     {
         std::lock_guard lock{status_mutex};
         status = result;
+    }
+    if (result.rfind("moved", 0) == 0 || result.rfind("partial move", 0) == 0) {
+        float to[3];
+        if (ReadPlayer(to, nullptr)) {
+            D1PlayTrace::NoteTeleport(to[0], to[1], to[2]);
+        }
     }
     if (result.rfind("moved", 0) == 0) {
         LOG_INFO(Lib_VideoOut, "D1 teleport: {}", result.substr(6));

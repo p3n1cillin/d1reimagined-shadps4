@@ -20,6 +20,9 @@ void OnHostMouseMotion(float xrel, float yrel);
 /// state getters are for the event thread; it does nothing on Windows. Call from the main thread.
 void OnHostEvent(const SDL_Event& event);
 
+/// D1: raw counts from a play-trace replay (D1_PADREPLAY), fed in place of OnHostMouseMotion.
+void AddReplayMotion(float dx, float dy);
+
 /// D1: mouse look settings, changed live by the F10 panel (start values: D1_MOUSE_LOOK_SENS,
 /// D1_MOUSE_ADS_SENS, D1_MOUSE_INVERT_Y).
 struct LookSettings {

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include "common/logging/log.h"
+#include "core/d1_playtrace.h"
 #include "core/file_sys/devices/logger.h"
 #include "core/libraries/kernel/file_system.h"
 
@@ -56,6 +57,7 @@ void Logger::log_flush() {
     if (buffer.empty()) {
         return;
     }
+    Core::D1PlayTrace::NoteDebugLine(std::string_view{buffer.data(), buffer.size()}); // D1
     if (is_err) {
         LOG_ERROR(Tty, "[{}] {}", prefix, std::string_view{buffer});
     } else {

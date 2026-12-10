@@ -447,7 +447,7 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         it.value() = std::make_unique<GraphicsPipeline>(
             instance, scheduler, desc_heap, profile, graphics_key, *pipeline_cache, infos,
             runtime_infos, fetch_shader, modules, sdata, false);
-        D1PlayTrace::NoteShaderCompile(D1CompileMs(d1_compile_start), pipeline_hash);
+        Core::D1PlayTrace::NoteShaderCompile(D1CompileMs(d1_compile_start), pipeline_hash);
 
         RegisterPipelineData(graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
@@ -482,7 +482,7 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
         it.value() = std::make_unique<ComputePipeline>(instance, scheduler, desc_heap, profile,
                                                        *pipeline_cache, compute_key, *infos[0],
                                                        modules[0], sdata, false);
-        D1PlayTrace::NoteShaderCompile(D1CompileMs(d1_compile_start), pipeline_hash);
+        Core::D1PlayTrace::NoteShaderCompile(D1CompileMs(d1_compile_start), pipeline_hash);
         RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
 

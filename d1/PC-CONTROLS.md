@@ -38,12 +38,16 @@ A controller keeps working beside the keyboard, with the console's own aim assis
 | Ghost / Director | Tab, M | touchpad |
 | Confirm in menus | Enter, left mouse button | cross |
 | Back in menus | Esc, right mouse button | circle |
+| Skip a cutscene | any key, then Backspace or Left Ctrl | any button, then circle |
 | Mouse 4 / Mouse 5 | reload or interact / crouch | square / circle |
 | Face buttons | NumPad 2 / 4 / 6 / 8 | cross / square / circle / triangle |
 
 Destiny 2 has actions that D1 does not. These are left out: class ability, air move, finisher and
 text chat. D1 has no separate kinetic, energy and power slots. Its triangle swaps the primary and
 special weapons on a tap and draws the heavy weapon on a hold, so 1 and 2 both swap.
+
+Cutscenes skip in two steps, as on the console: any key or button shows the "Skip" prompt, then
+Backspace or Left Ctrl (circle) skips. Esc opens the character screen in play, so it does not skip.
 
 The numpad keys keep the emulator's default face buttons (NumPad 2 is X), which the layout uses for
 nothing else. Scripts and tools that press them, such as the lab's contained boot (NumPad 2 at the

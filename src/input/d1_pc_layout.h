@@ -30,6 +30,7 @@ axis_left_x_plus = d
 cross = space            # jump
 l3 = lshift              # sprint
 circle = lctrl           # crouch
+circle = backspace       # back / skip a cutscene (after any key shows the prompt)
 
 # Combat
 square = r               # reload (tap)
@@ -111,6 +112,7 @@ constexpr std::uint64_t Hash(std::string_view text) {
 /// build and never edited, so the emulator replaces it with the current layout.
 constexpr std::uint64_t EarlierTexts[] = {
     0x1614c87ccd572630ull, // before the numpad face buttons (6 Nov 2026)
+    0x898dd4c165b94bc1ull, // before Backspace as circle (cutscene skip)
 };
 
 /// True if `file` is an unedited copy of an earlier built-in layout.

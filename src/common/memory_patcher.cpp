@@ -14,6 +14,7 @@
 #include "common/path_util.h"
 #include "core/d1_frame_rate.h"
 #include "core/d1_frame_time.h"
+#include "core/d1_item_cap.h"
 #include "core/d1_kbm_prompts.h"
 #include "core/d1_native_mouse.h"
 #include "core/d1_recoil.h"
@@ -299,6 +300,7 @@ void OnGameLoaded() {
     ApplyPendingPatches();
     Core::D1NativeMouse::Install();
     Core::D1KbmPrompts::Install(); // D1 (Platinum Banner)
+    Core::D1ItemCap::Install();
     Core::D1FrameRate::Install();
     Core::D1FrameTime::Install();
     Core::D1Stability::Install();

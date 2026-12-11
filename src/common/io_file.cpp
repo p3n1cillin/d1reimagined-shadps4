@@ -13,6 +13,9 @@
 #ifdef _WIN32
 #include "common/ntapi.h"
 
+#include <mutex>
+#include <string>
+#include <unordered_set>
 #include <io.h>
 #include <share.h>
 #include <windows.h>
@@ -87,6 +90,20 @@ std::optional<FileInfo> GetFileInfoFromPath(const fs::path& path) {
         info.identity.file_lo = 1;
     }
     return info;
+}
+
+// The fallback can run on every stat of the same file; warn once per path.
+void WarnPathStatFallback(const fs::path& path, const char* why) {
+    static std::mutex mutex;
+    static std::unordered_set<std::wstring> warned;
+    {
+        std::scoped_lock lock{mutex};
+        if (!warned.insert(path.native()).second) {
+            return;
+        }
+    }
+    LOG_WARNING(Common_Filesystem, "{} for {}, using path-based stat (warned once per file)", why,
+                PathToUTF8String(path));
 }
 
 #else
@@ -460,6 +477,10 @@ std::optional<FileInfo> GetFileInfo(const std::filesystem::path& path) {
     }
     const auto info = GetFileInfoFromHandle(handle);
     CloseHandle(handle);
+    if (!info) {
+        WarnPathStatFallback(path, "Handle-based stat failed");
+        return GetFileInfoFromPath(path);
+    }
     return info;
 #else
     struct stat stat{};
@@ -477,15 +498,13 @@ std::optional<FileInfo> IOFile::GetInfo() const {
 #ifdef _WIN32
     const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file)));
     if (handle == INVALID_HANDLE_VALUE) {
-        LOG_WARNING(Common_Filesystem, "No OS handle for {}, using path-based stat",
-                    PathToUTF8String(file_path));
+        WarnPathStatFallback(file_path, "No OS handle");
         return GetFileInfoFromPath(file_path);
     }
     if (const auto info = GetFileInfoFromHandle(handle)) {
         return info;
     }
-    LOG_WARNING(Common_Filesystem, "Handle-based stat failed for {}, using path-based stat",
-                PathToUTF8String(file_path));
+    WarnPathStatFallback(file_path, "Handle-based stat failed");
     return GetFileInfoFromPath(file_path);
 #else
     struct stat stat{};

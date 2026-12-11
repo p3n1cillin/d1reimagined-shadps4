@@ -38,10 +38,13 @@ namespace {
 std::optional<FileInfo> GetFileInfoFromHandle(HANDLE handle) {
     BY_HANDLE_FILE_INFORMATION stat{};
     FILE_BASIC_INFO basic{};
-    if (!GetFileInformationByHandle(handle, &stat) ||
-        !GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) {
+    if (!GetFileInformationByHandle(handle, &stat)) {
         return std::nullopt;
     }
+    // Some hosts (Wine/Proton on external drives) fail this query; keep size and identity and
+    // report zero times instead of failing the whole stat.
+    const bool has_basic =
+        GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic)) != 0;
     FileInfo info{};
     FILE_ID_INFO id{};
     if (GetFileInformationByHandleEx(handle, FileIdInfo, &id, sizeof(id))) {
@@ -59,9 +62,30 @@ std::optional<FileInfo> GetFileInfoFromHandle(HANDLE handle) {
         seconds = static_cast<s64>(ticks / 10'000'000) - 11'644'473'600;
         nanoseconds = static_cast<s64>(ticks % 10'000'000) * 100;
     };
-    set_time(basic.LastWriteTime, info.mtime_sec, info.mtime_nsec);
-    set_time(basic.LastAccessTime, info.atime_sec, info.atime_nsec);
-    set_time(basic.ChangeTime, info.ctime_sec, info.ctime_nsec);
+    if (has_basic) {
+        set_time(basic.LastWriteTime, info.mtime_sec, info.mtime_nsec);
+        set_time(basic.LastAccessTime, info.atime_sec, info.atime_nsec);
+        set_time(basic.ChangeTime, info.ctime_sec, info.ctime_nsec);
+    }
+    return info;
+}
+
+// Used when the handle-based query fails: size from the path and a stable identity hashed from it.
+std::optional<FileInfo> GetFileInfoFromPath(const fs::path& path) {
+    std::error_code ec;
+    FileInfo info{};
+    info.is_directory = fs::is_directory(path, ec);
+    if (!info.is_directory) {
+        info.size = fs::file_size(path, ec);
+        if (ec) {
+            return std::nullopt;
+        }
+    }
+    info.identity.device = ~u64{0};
+    info.identity.file_lo = std::hash<std::wstring>{}(path.lexically_normal().native());
+    if (info.identity.file_lo == 0) {
+        info.identity.file_lo = 1;
+    }
     return info;
 }
 
@@ -453,9 +477,16 @@ std::optional<FileInfo> IOFile::GetInfo() const {
 #ifdef _WIN32
     const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(_fileno(file)));
     if (handle == INVALID_HANDLE_VALUE) {
-        return std::nullopt;
+        LOG_WARNING(Common_Filesystem, "No OS handle for {}, using path-based stat",
+                    PathToUTF8String(file_path));
+        return GetFileInfoFromPath(file_path);
     }
-    return GetFileInfoFromHandle(handle);
+    if (const auto info = GetFileInfoFromHandle(handle)) {
+        return info;
+    }
+    LOG_WARNING(Common_Filesystem, "Handle-based stat failed for {}, using path-based stat",
+                PathToUTF8String(file_path));
+    return GetFileInfoFromPath(file_path);
 #else
     struct stat stat{};
     if (::fstat(fileno(file), &stat) != 0) {

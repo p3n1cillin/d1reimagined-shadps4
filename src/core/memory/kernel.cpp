@@ -257,6 +257,11 @@ s32 MemoryManager::MapMemory(VAddr* out_addr, u64 size, MemoryProt prot, MemoryM
         case Core::FileSys::FileType::Regular: {
             Core::FileSys::FileStat stat{};
             file->handle->Stat(stat);
+            if (stat.inode == 0) {
+                stat.size = file->handle->Size();
+                LOG_ERROR(Kernel_Fs, "mmap: stat failed for {}, using file size {}",
+                          file->m_guest_name, stat.size);
+            }
             if (offset + size > Common::AlignUpPow2(stat.size, PAGE_SIZE)) {
                 return ORBIS_KERNEL_ERROR_EACCES;
             }

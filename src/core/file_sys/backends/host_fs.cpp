@@ -37,6 +37,13 @@ HostFile::HostFile(std::filesystem::path host_path, Common::FS::FileAccessMode m
     if (const auto info = m_file.GetInfo()) {
         m_inode = GetGuestInode(FileIdentity{.host = info->identity}).value_or(0);
     }
+    if (m_inode == 0 && m_file.IsOpen()) {
+        // No host identity available: derive a stable nonzero one from the path.
+        Common::FS::FileIdentity identity{};
+        identity.device = ~u64{0};
+        identity.file_lo = std::hash<std::string>{}(m_path.generic_string());
+        m_inode = GetGuestInode(FileIdentity{.host = identity}).value_or(0);
+    }
 }
 
 s64 HostFile::Read(void* dst, u64 size) {

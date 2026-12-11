@@ -482,7 +482,7 @@ void TranslateToGuest(const Config& config, sockaddr* addr, socklen_t len, bool 
     if (!Ipv4Address(addr, len, &ip, &port)) {
         return;
     }
-    if (ip == config.bind && bound_any && config.bind != config.relay) {
+    if (ip == config.bind && bound_any) {
         reinterpret_cast<sockaddr_in*>(addr)->sin_addr.s_addr = htonl(0);
     } else if (ip == config.relay || ip == config.bind) {
         auto* in = reinterpret_cast<sockaddr_in*>(addr);

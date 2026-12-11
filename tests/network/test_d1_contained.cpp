@@ -592,6 +592,17 @@ TEST(D1ContainedSource, BoundAnyShowsAsAny) {
     EXPECT_EQ(v6.sin6_family, AF_INET6);
 }
 
+TEST(D1ContainedSource, BoundAnyShowsAsAnyWithTheLoopbackRelay) {
+    const Config c = WithPorts("127.0.0.1", "20080,20443");
+    sockaddr_in a = V4(LoopbackAddress, 3075);
+    TranslateToGuest(c, reinterpret_cast<sockaddr*>(&a), sizeof(a), true);
+    EXPECT_EQ(Host32(a), 0u);
+    EXPECT_EQ(ntohs(a.sin_port), 3075);
+    sockaddr_in b = V4(LoopbackAddress, 3075);
+    TranslateToGuest(c, reinterpret_cast<sockaddr*>(&b), sizeof(b), false);
+    EXPECT_EQ(Host32(b), Ip(10, 77, 0, 2));
+}
+
 TEST(D1ContainedEmulator, OnlyLoopbackAndNamedHostsAreReachable) {
     const Config c = Contained();
     EXPECT_EQ(EmulatorConnectAddress(c, "127.0.0.1"), "127.0.0.1");

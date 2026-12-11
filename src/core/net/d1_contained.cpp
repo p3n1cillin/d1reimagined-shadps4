@@ -361,7 +361,7 @@ Config BuildConfig(const std::optional<std::string>& contained,
     config.host_ports = std::move(ports);
     config.relay = *relay;
     config.guest = *guest;
-    config.bind = BindAddressFor(*relay);
+    config.bind = *relay == LoopbackAddress ? LoopbackAddress : BindAddressFor(*relay);
     if (hosts_text) {
         for (std::string& name : ParseHostsFile(*hosts_text, &config.ignored_hosts_lines)) {
             config.names.insert(std::move(name));
@@ -453,17 +453,20 @@ bool TranslateBind(const Config& config, const sockaddr* addr, socklen_t len, so
     if (config.mode != Mode::Contained || !Ipv4Address(addr, len, &ip, &port)) {
         return false;
     }
+    // D1 FORK-LOCAL: with B = 127.0.0.1 (a Mac has no other loopback address) G is 127.0.0.1 too,
+    // so a guest listener shares the user's localhost. Its port must not be one the relay listens
+    // on; other fixed ports stay allowed because the game's own are not known.
+    const bool shared_loopback = config.relay == LoopbackAddress;
+    if (shared_loopback && port != 0 &&
+        (HostPortAllowed(config, ntohs(port)) || ntohs(port) == RelayShadnetPort) &&
+        config.has_host_ports) {
+        return false;
+    }
     if (ip == 0 || ip == config.guest) {
         MakeIpv4(config.bind, port, out, out_len);
         return true;
     }
     if (ip == LoopbackAddress) {
-        // D1 FORK-LOCAL: with B = 127.0.0.1 a guest listener there would sit among the user's own
-        // localhost services (and on the relay's ports), so it is refused. Binds to any or V
-        // still go to G (127.0.0.3), never to 127.0.0.1.
-        if (config.relay == LoopbackAddress) {
-            return false;
-        }
         MakeIpv4(ip, port, out, out_len);
         return true;
     }
@@ -479,7 +482,7 @@ void TranslateToGuest(const Config& config, sockaddr* addr, socklen_t len, bool 
     if (!Ipv4Address(addr, len, &ip, &port)) {
         return;
     }
-    if (ip == config.bind && bound_any) {
+    if (ip == config.bind && bound_any && config.bind != config.relay) {
         reinterpret_cast<sockaddr_in*>(addr)->sin_addr.s_addr = htonl(0);
     } else if (ip == config.relay || ip == config.bind) {
         auto* in = reinterpret_cast<sockaddr_in*>(addr);

@@ -50,6 +50,7 @@ struct Config {
 
 inline constexpr u32 LoopbackAddress = 0x7f000001;
 inline constexpr size_t MaxHostPorts = 16;
+inline constexpr u16 RelayShadnetPort = 31313; // the relay's role-1 listener, never a guest bind
 inline constexpr const char* DefaultGuestAddress = "10.77.0.2";
 
 std::optional<u32> ParseIpv4(std::string_view text);

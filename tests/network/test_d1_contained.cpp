@@ -369,7 +369,7 @@ TEST(D1ContainedHostPorts, LoopbackRelayWithPortsIsContained) {
     const Config c = WithPorts("127.0.0.1", "20080,20443");
     ASSERT_EQ(c.mode, Mode::Contained);
     EXPECT_EQ(c.relay, LoopbackAddress);
-    EXPECT_EQ(c.bind, Ip(127, 0, 0, 3));
+    EXPECT_EQ(c.bind, LoopbackAddress);
     sockaddr_in out{};
     for (const u16 port : {20080, 20443}) {
         ASSERT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), port), &out));
@@ -384,15 +384,27 @@ TEST(D1ContainedHostPorts, LoopbackRelayWithPortsIsContained) {
     EXPECT_NE(StartupMessage(c).find("host ports only: 20080,20443"), std::string::npos);
 }
 
-TEST(D1ContainedHostPorts, LoopbackRelayGuestBindsNeverTouchLocalhost) {
-    const Config c = WithPorts("127.0.0.1", "20080,20443");
+TEST(D1ContainedHostPorts, LoopbackRelayGuestBindsStayOffRelayPorts) {
+    const Config c = WithPorts("127.0.0.1", "20080,20443,3075");
     sockaddr_in out{};
-    ASSERT_TRUE(Translate(c, V4(0, 3074), &out, true));
-    EXPECT_EQ(Host32(out), Ip(127, 0, 0, 3));
-    ASSERT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), 3074), &out, true));
-    EXPECT_EQ(Host32(out), Ip(127, 0, 0, 3));
-    EXPECT_FALSE(Translate(c, V4(LoopbackAddress, 3074), &out, true));
-    EXPECT_FALSE(Translate(c, V4(LoopbackAddress, 20080), &out, true));
+    ASSERT_TRUE(Translate(c, V4(0, 0), &out, true));
+    EXPECT_EQ(Host32(out), LoopbackAddress);
+    EXPECT_EQ(ntohs(out.sin_port), 0);
+    ASSERT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), 5000), &out, true));
+    EXPECT_EQ(Host32(out), LoopbackAddress);
+    EXPECT_EQ(ntohs(out.sin_port), 5000);
+    ASSERT_TRUE(Translate(c, V4(LoopbackAddress, 5000), &out, true));
+    EXPECT_EQ(Host32(out), LoopbackAddress);
+    for (const u32 ip : {0u, Ip(10, 77, 0, 2), LoopbackAddress}) {
+        for (const u16 port : {3075, 31313, 20080}) {
+            EXPECT_FALSE(Translate(c, V4(ip, port), &out, true)) << port;
+        }
+    }
+}
+
+TEST(D1ContainedHostPorts, EmptyListFailsClosed) {
+    EXPECT_EQ(WithPorts("127.0.0.1", "").mode, Mode::FailClosed);
+    EXPECT_EQ(WithPorts("127.0.0.1", "  ").mode, Mode::FailClosed);
 }
 
 TEST(D1ContainedHostPorts, InvalidListsFailClosed) {
@@ -865,6 +877,36 @@ TEST_F(D1ContainedSockets, TcpConnectToTheGuestAddressReachesTheRelay) {
     char got[8]{};
     EXPECT_EQ(::recv(accepted, got, sizeof(got), 0), 5);
     EXPECT_EQ(std::string(got, 5), "hello");
+}
+
+TEST(D1ContainedLoopbackSockets, UnboundUdpSendUsesTheImplicitBindToLoopback) {
+    ASSERT_TRUE(Host::Initialize());
+    const Config config = WithPorts("127.0.0.1", "20080,20443");
+    OverrideForTesting(&config);
+    const auto relay = ::socket(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_NE(relay, Host::InvalidSocket);
+    sockaddr_in addr = V4(LoopbackAddress, 20080);
+    if (::bind(relay, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        Host::CloseSocket(relay);
+        OverrideForTesting(nullptr);
+        GTEST_SKIP() << "127.0.0.1:20080 is in use";
+    }
+    const auto udp = SocketCreate(AF_INET, SOCK_DGRAM, 0);
+    ASSERT_EQ(udp.error, Error::Ok);
+    const sockaddr_in to = V4(config.guest, 20080);
+    EXPECT_EQ(SocketSendTo(static_cast<s32>(udp.value), "x", 1, 0, false, Sa(to), sizeof(to)).value,
+              1);
+    Host::WakeHandle wake;
+    EXPECT_EQ(Host::WaitOne(relay, Host::Readable, wake, Host::Clock::now() + 5s),
+              Host::WaitResult::Ready);
+    const sockaddr_in refused = V4(config.guest, 20081);
+    EXPECT_EQ(
+        SocketSendTo(static_cast<s32>(udp.value), "x", 1, 0, false, Sa(refused), sizeof(refused))
+            .error,
+        Error::NetUnreach);
+    SocketClose(static_cast<s32>(udp.value));
+    Host::CloseSocket(relay);
+    OverrideForTesting(nullptr);
 }
 
 TEST_F(D1ContainedSockets, ConnectToAnythingElseIsRefusedBeforeItIsSent) {

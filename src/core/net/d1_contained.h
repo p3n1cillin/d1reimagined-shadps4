@@ -5,7 +5,9 @@
 //
 // Destiny rejects 127.0.0.1 as its own address, so the guest is shown V (D1_GUEST_IP, default
 // 10.77.0.2) while the host side uses a loopback address B (D1_NET_CONTAINED). Every other
-// destination is refused. The address and name rules here are pure: no socket calls.
+// destination is refused. B may be 127.0.0.1 only with D1_NET_HOST_PORTS, the host ports the guest
+// may reach; guest connects, sends and binds on 127.0.0.1 outside that list are refused. The
+// address and name rules here are pure: no socket calls.
 
 #pragma once
 
@@ -42,9 +44,12 @@ struct Config {
     std::string error;              // why FailClosed
     size_t ignored_hosts_lines = 0; // D1_NET_HOSTS lines that could not be used
     u16 low_port_offset = 0;        // D1_NET_LOW_PORT_OFFSET: guest ports below 1024 go to port+N
+    bool has_host_ports = false;    // D1_NET_HOST_PORTS was given (and valid)
+    std::vector<u16> host_ports;    // the only host ports (after the offset) the guest may reach
 };
 
 inline constexpr u32 LoopbackAddress = 0x7f000001;
+inline constexpr size_t MaxHostPorts = 16;
 inline constexpr const char* DefaultGuestAddress = "10.77.0.2";
 
 std::optional<u32> ParseIpv4(std::string_view text);
@@ -67,8 +72,11 @@ u32 BindAddressFor(u32 relay);
 Config BuildConfig(const std::optional<std::string>& contained,
                    const std::optional<std::string>& guest_ip, bool hosts_set,
                    const std::optional<std::string>& hosts_text,
-                   const std::optional<std::string>& low_port_offset = std::nullopt);
+                   const std::optional<std::string>& low_port_offset = std::nullopt,
+                   const std::optional<std::string>& host_ports = std::nullopt);
 std::string StartupMessage(const Config& config);
+// True when the config has no host port list, or the (host byte order) port is in it.
+bool HostPortAllowed(const Config& config, u16 port);
 
 enum class NameKind {
     Localhost, // keep the existing handling (also what mode Off answers)

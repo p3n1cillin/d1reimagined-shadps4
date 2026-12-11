@@ -44,9 +44,36 @@ bool IsLoopbackRange(u32 address) {
     return (address >> 24) == 127;
 }
 
-bool ValidRelay(u32 address) {
-    return IsLoopbackRange(address) && address != LoopbackAddress && address != 0x7f000000 &&
-           address != 0x7fffffff;
+bool ValidRelay(u32 address, bool has_host_ports) {
+    return IsLoopbackRange(address) && (address != LoopbackAddress || has_host_ports) &&
+           address != 0x7f000000 && address != 0x7fffffff;
+}
+
+bool ParseHostPorts(std::string_view text, std::vector<u16>* out) {
+    size_t pos = 0;
+    while (true) {
+        const size_t end = text.find(',', pos);
+        const std::string_view part =
+            Trim(text.substr(pos, end == std::string_view::npos ? end : end - pos));
+        if (part.empty() || part.size() > 5 || out->size() >= MaxHostPorts) {
+            return false;
+        }
+        u32 value = 0;
+        for (const char c : part) {
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            value = value * 10 + static_cast<u32>(c - '0');
+        }
+        if (value < 1 || value > 65535) {
+            return false;
+        }
+        out->push_back(static_cast<u16>(value));
+        if (end == std::string_view::npos) {
+            return true;
+        }
+        pos = end + 1;
+    }
 }
 
 bool ValidGuest(u32 address) {
@@ -132,8 +159,9 @@ Config LoadFromEnvironment() {
         }
     }
     const auto low_port_offset = Getenv("D1_NET_LOW_PORT_OFFSET");
-    Config config =
-        BuildConfig(contained, guest_ip, hosts_path.has_value(), hosts_text, low_port_offset);
+    const auto host_ports = Getenv("D1_NET_HOST_PORTS");
+    Config config = BuildConfig(contained, guest_ip, hosts_path.has_value(), hosts_text,
+                                low_port_offset, host_ports);
     if (config.mode == Mode::Contained) {
         Emit(LogLevel::Info, StartupMessage(config));
         if (config.low_port_offset != 0) {
@@ -274,16 +302,29 @@ u32 BindAddressFor(u32 relay) {
 Config BuildConfig(const std::optional<std::string>& contained,
                    const std::optional<std::string>& guest_ip, bool hosts_set,
                    const std::optional<std::string>& hosts_text,
-                   const std::optional<std::string>& low_port_offset) {
+                   const std::optional<std::string>& low_port_offset,
+                   const std::optional<std::string>& host_ports) {
     Config config;
     if (!contained) {
         return config; // not set at all: off. Set but blank is an error.
     }
     config.mode = Mode::FailClosed;
     const auto relay = ParseIpv4(Trim(*contained));
-    if (!relay || !ValidRelay(*relay)) {
+    if (relay && *relay == LoopbackAddress && !host_ports) {
+        config.error = "D1_NET_CONTAINED=127.0.0.1 needs D1_NET_HOST_PORTS (the only host ports "
+                       "the guest may reach)";
+        return config;
+    }
+    std::vector<u16> ports;
+    if (host_ports && !ParseHostPorts(*host_ports, &ports)) {
+        config.error = "D1_NET_HOST_PORTS=" + *host_ports +
+                       " is not a list of 1 to 16 ports (1..65535) separated by commas";
+        return config;
+    }
+    if (!relay || !ValidRelay(*relay, host_ports.has_value())) {
         config.error = "D1_NET_CONTAINED=" + *contained +
-                       " is not an IPv4 address in 127.0.0.0/8 other than 127.0.0.1";
+                       " is not an IPv4 address in 127.0.0.0/8 (127.0.0.1 only with "
+                       "D1_NET_HOST_PORTS)";
         return config;
     }
     const std::string guest_text =
@@ -316,6 +357,8 @@ Config BuildConfig(const std::optional<std::string>& contained,
         }
         config.low_port_offset = static_cast<u16>(offset);
     }
+    config.has_host_ports = host_ports.has_value();
+    config.host_ports = std::move(ports);
     config.relay = *relay;
     config.guest = *guest;
     config.bind = BindAddressFor(*relay);
@@ -329,8 +372,21 @@ Config BuildConfig(const std::optional<std::string>& contained,
 }
 
 std::string StartupMessage(const Config& config) {
-    return "D1 contained network: " + FormatIpv4(config.guest) + " -> " + FormatIpv4(config.relay) +
-           ", " + std::to_string(config.names.size()) + " names, everything else refused";
+    std::string message = "D1 contained network: " + FormatIpv4(config.guest) + " -> " +
+                          FormatIpv4(config.relay) + ", " + std::to_string(config.names.size()) +
+                          " names, everything else refused";
+    if (config.has_host_ports) {
+        message += ", host ports only:";
+        for (size_t i = 0; i < config.host_ports.size(); ++i) {
+            message += (i == 0 ? " " : ",") + std::to_string(config.host_ports[i]);
+        }
+    }
+    return message;
+}
+
+bool HostPortAllowed(const Config& config, u16 port) {
+    return !config.has_host_ports || std::find(config.host_ports.begin(), config.host_ports.end(),
+                                               port) != config.host_ports.end();
 }
 
 NameResult ResolveName(const Config& config, std::string_view name) {
@@ -370,10 +426,17 @@ bool TranslateDestination(const Config& config, const sockaddr* addr, socklen_t 
         if (config.low_port_offset != 0 && host_port < 1024) {
             port = htons(static_cast<u16>(host_port + config.low_port_offset));
         }
+        if (!HostPortAllowed(config, ntohs(port))) {
+            return false;
+        }
         MakeIpv4(config.relay, port, out, out_len);
         return true;
     }
     if (ip == LoopbackAddress) {
+        // D1 FORK-LOCAL: with B = 127.0.0.1 this is the relay too, so the port list applies.
+        if (config.relay == LoopbackAddress && !HostPortAllowed(config, ntohs(port))) {
+            return false;
+        }
         MakeIpv4(ip, port, out, out_len);
         return true;
     }
@@ -395,6 +458,12 @@ bool TranslateBind(const Config& config, const sockaddr* addr, socklen_t len, so
         return true;
     }
     if (ip == LoopbackAddress) {
+        // D1 FORK-LOCAL: with B = 127.0.0.1 a guest listener there would sit among the user's own
+        // localhost services (and on the relay's ports), so it is refused. Binds to any or V
+        // still go to G (127.0.0.3), never to 127.0.0.1.
+        if (config.relay == LoopbackAddress) {
+            return false;
+        }
         MakeIpv4(ip, port, out, out_len);
         return true;
     }

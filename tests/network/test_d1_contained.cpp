@@ -353,6 +353,112 @@ TEST(D1ContainedLowPort, EmulatorClientUrlsMoveToTheRelayPorts) {
     OverrideForTesting(nullptr);
 }
 
+Config WithPorts(const std::string& relay, const std::string& ports,
+                 const std::optional<std::string>& offset = std::nullopt) {
+    return BuildConfig(relay, std::nullopt, true, Hosts, offset, ports);
+}
+
+TEST(D1ContainedHostPorts, LoopbackRelayNeedsThePortList) {
+    const Config c = BuildConfig("127.0.0.1", std::nullopt, true, Hosts);
+    EXPECT_EQ(c.mode, Mode::FailClosed);
+    EXPECT_EQ(c.error, "D1_NET_CONTAINED=127.0.0.1 needs D1_NET_HOST_PORTS (the only host ports "
+                       "the guest may reach)");
+}
+
+TEST(D1ContainedHostPorts, LoopbackRelayWithPortsIsContained) {
+    const Config c = WithPorts("127.0.0.1", "20080,20443");
+    ASSERT_EQ(c.mode, Mode::Contained);
+    EXPECT_EQ(c.relay, LoopbackAddress);
+    EXPECT_EQ(c.bind, Ip(127, 0, 0, 3));
+    sockaddr_in out{};
+    for (const u16 port : {20080, 20443}) {
+        ASSERT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), port), &out));
+        EXPECT_EQ(Host32(out), LoopbackAddress);
+        EXPECT_EQ(ntohs(out.sin_port), port);
+    }
+    EXPECT_FALSE(Translate(c, V4(Ip(10, 77, 0, 2), 20081), &out));
+    EXPECT_FALSE(Translate(c, V4(Ip(10, 77, 0, 2), 80), &out));
+    EXPECT_TRUE(Translate(c, V4(LoopbackAddress, 20443), &out));
+    EXPECT_FALSE(Translate(c, V4(LoopbackAddress, 5432), &out));
+    EXPECT_FALSE(Translate(c, V4(Ip(8, 8, 8, 8), 20080), &out));
+    EXPECT_NE(StartupMessage(c).find("host ports only: 20080,20443"), std::string::npos);
+}
+
+TEST(D1ContainedHostPorts, LoopbackRelayGuestBindsNeverTouchLocalhost) {
+    const Config c = WithPorts("127.0.0.1", "20080,20443");
+    sockaddr_in out{};
+    ASSERT_TRUE(Translate(c, V4(0, 3074), &out, true));
+    EXPECT_EQ(Host32(out), Ip(127, 0, 0, 3));
+    ASSERT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), 3074), &out, true));
+    EXPECT_EQ(Host32(out), Ip(127, 0, 0, 3));
+    EXPECT_FALSE(Translate(c, V4(LoopbackAddress, 3074), &out, true));
+    EXPECT_FALSE(Translate(c, V4(LoopbackAddress, 20080), &out, true));
+}
+
+TEST(D1ContainedHostPorts, InvalidListsFailClosed) {
+    const std::string seventeen = "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17";
+    for (const std::string& bad :
+         {std::string(""), std::string("0"), std::string("70000"), std::string("a"),
+          std::string("20080,"), std::string(",20080"), std::string("20080,,20443"),
+          std::string("-1"), std::string("20 080"), seventeen}) {
+        EXPECT_EQ(WithPorts("127.0.0.1", bad).mode, Mode::FailClosed) << bad;
+        EXPECT_EQ(WithPorts("127.77.0.2", bad).mode, Mode::FailClosed) << bad;
+    }
+    EXPECT_EQ(WithPorts("127.0.0.1", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16").mode,
+              Mode::Contained);
+    EXPECT_EQ(WithPorts("127.0.0.1", " 20080 , 65535 ").mode, Mode::Contained);
+}
+
+TEST(D1ContainedHostPorts, OtherRelayWithoutListIsUnchanged) {
+    const Config c = Contained();
+    ASSERT_EQ(c.mode, Mode::Contained);
+    EXPECT_FALSE(c.has_host_ports);
+    sockaddr_in out{};
+    EXPECT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), 20081), &out));
+    EXPECT_TRUE(Translate(c, V4(LoopbackAddress, 5432), &out));
+    EXPECT_TRUE(Translate(c, V4(LoopbackAddress, 3074), &out, true));
+    EXPECT_EQ(StartupMessage(c).find("host ports"), std::string::npos);
+}
+
+TEST(D1ContainedHostPorts, OtherRelayWithListIsRestricted) {
+    const Config c = WithPorts("127.77.0.2", "20080,20443");
+    ASSERT_EQ(c.mode, Mode::Contained);
+    sockaddr_in out{};
+    ASSERT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), 20080), &out));
+    EXPECT_EQ(Host32(out), Ip(127, 77, 0, 2));
+    EXPECT_FALSE(Translate(c, V4(Ip(10, 77, 0, 2), 20081), &out));
+    EXPECT_TRUE(Translate(c, V4(LoopbackAddress, 5432), &out));
+}
+
+TEST(D1ContainedHostPorts, TheBootScriptList) {
+    // Connect and sendto both go through TranslateDestination, so the list covers TCP and UDP.
+    const Config c =
+        WithPorts("127.0.0.1", "20080,20443,3075,4110,8080,8788,31315,32556", std::string("20000"));
+    ASSERT_EQ(c.mode, Mode::Contained);
+    EXPECT_EQ(c.host_ports.size(), 8u);
+    sockaddr_in out{};
+    for (const u16 port : {20080, 20443, 3075, 4110, 8080, 8788, 31315, 32556}) {
+        EXPECT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), port), &out)) << port;
+    }
+    for (const u16 port : {4111, 3074, 22, 5432, 20081}) {
+        EXPECT_FALSE(Translate(c, V4(Ip(10, 77, 0, 2), port), &out)) << port;
+    }
+}
+
+TEST(D1ContainedHostPorts, ListAppliesAfterTheLowPortOffset) {
+    for (const char* relay : {"127.0.0.1", "127.77.0.2"}) {
+        const Config c = WithPorts(relay, "20080,20443", std::string("20000"));
+        ASSERT_EQ(c.mode, Mode::Contained) << relay;
+        sockaddr_in out{};
+        ASSERT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), 443), &out));
+        EXPECT_EQ(ntohs(out.sin_port), 20443);
+        ASSERT_TRUE(Translate(c, V4(Ip(10, 77, 0, 2), 80), &out));
+        EXPECT_EQ(ntohs(out.sin_port), 20080);
+        EXPECT_FALSE(Translate(c, V4(Ip(10, 77, 0, 2), 81), &out));
+        EXPECT_FALSE(Translate(c, V4(Ip(10, 77, 0, 2), 443 + 1), &out));
+    }
+}
+
 TEST(D1ContainedDestination, LoopbackIsUnchanged) {
     sockaddr_in out{};
     ASSERT_TRUE(Translate(Contained(), V4(LoopbackAddress, 8788), &out));

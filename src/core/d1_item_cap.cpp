@@ -56,7 +56,7 @@ constexpr std::array<u8, 5> StatReturnSpan = {0x03, 0x5D, 0xB4, 0x89, 0xD8};
 constexpr u64 StatReturn2 = 0x26FB46; // mov eax,ebx ; add rsp,0x28 (eax = the stat value)
 constexpr std::array<u8, 6> StatReturn2Span = {0x89, 0xD8, 0x48, 0x83, 0xC4, 0x28};
 
-int g_item_level_cap = 60; // D1_ITEM_LEVEL_CAP; 0 = off
+int g_item_level_cap = 0; // D1_ITEM_LEVEL_CAP; unset or 0 = off (opt-in)
 bool g_quality_probe = false;
 
 void PS4_SYSV_ABI OnStatReturn(D1DetourRegisters* regs, u64) {

@@ -22,6 +22,11 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#elif defined(__linux__)
+#include <cstdio>
+#include <sys/types.h>
+#include <sys/uio.h>
+#include <unistd.h>
 #endif
 
 namespace Core::D1Teleport {
@@ -61,6 +66,30 @@ bool Accessible(u64 address, size_t size, bool write) {
         cursor = reinterpret_cast<u64>(info.BaseAddress) + info.RegionSize;
     }
     return true;
+#elif defined(__linux__)
+    // The guest runs inside this process, so its addresses are ours. Look the range up in the
+    // process's own mappings: every page of it must be mapped with the permission needed.
+    FILE* maps = std::fopen("/proc/self/maps", "r");
+    if (maps == nullptr) {
+        return false;
+    }
+    u64 cursor = address;
+    const u64 end = address + size;
+    char line[512];
+    while (cursor < end && std::fgets(line, sizeof(line), maps) != nullptr) {
+        unsigned long long lo = 0, hi = 0;
+        char perms[8] = {};
+        if (std::sscanf(line, "%llx-%llx %7s", &lo, &hi, perms) != 3 || hi <= cursor) {
+            continue;
+        }
+        if (lo > cursor || perms[0] != 'r' || (write && perms[1] != 'w')) {
+            std::fclose(maps);
+            return false;
+        }
+        cursor = hi;
+    }
+    std::fclose(maps);
+    return cursor >= end;
 #else
     return false;
 #endif
@@ -73,6 +102,11 @@ bool Read(u64 address, T& out) {
     return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(address), &out,
                              sizeof(T), &done) &&
            done == sizeof(T);
+#elif defined(__linux__)
+    // process_vm_readv on ourselves fails with EFAULT on an unmapped address instead of crashing.
+    iovec local{&out, sizeof(T)};
+    iovec remote{reinterpret_cast<void*>(address), sizeof(T)};
+    return process_vm_readv(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(sizeof(T));
 #else
     return false;
 #endif
@@ -85,6 +119,10 @@ bool Write(u64 address, const T& value) {
     return WriteProcessMemory(GetCurrentProcess(), reinterpret_cast<LPVOID>(address), &value,
                               sizeof(T), &done) &&
            done == sizeof(T);
+#elif defined(__linux__)
+    iovec local{const_cast<T*>(&value), sizeof(T)};
+    iovec remote{reinterpret_cast<void*>(address), sizeof(T)};
+    return process_vm_writev(getpid(), &local, 1, &remote, 1, 0) == static_cast<ssize_t>(sizeof(T));
 #else
     return false;
 #endif

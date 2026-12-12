@@ -955,7 +955,12 @@ TEST_F(D1ContainedSockets, ConnectToAnythingElseIsRefusedBeforeItIsSent) {
 TEST_F(D1ContainedSockets, BindToAnyListensOnTheThirdAddressAndShowsAny) {
     const s32 udp = Guest(SOCK_DGRAM);
     const sockaddr_in any = V4(0, 0);
-    ASSERT_EQ(SocketBind(udp, Sa(any), sizeof(any)).error, Error::Ok);
+    const Error bound = SocketBind(udp, Sa(any), sizeof(any)).error;
+    if (bound == Error::AddrNotAvail) {
+        // macOS has only 127.0.0.1 unless the extra loopback addresses are aliased.
+        GTEST_SKIP() << "the third loopback address is not configured here";
+    }
+    ASSERT_EQ(bound, Error::Ok);
     sockaddr_in name{};
     socklen_t len = sizeof(name);
     ASSERT_EQ(SocketGetName(udp, reinterpret_cast<sockaddr*>(&name), &len).error, Error::Ok);

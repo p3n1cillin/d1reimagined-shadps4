@@ -227,6 +227,7 @@ jobs:
         append-timestamp: false
         create-symlink: true
         key: ${{env.cache-name}}-${{ hashFiles('**/CMakeLists.txt', 'cmake/**') }}
+        max-size: 500M
         variant: sccache
 
     - name: Print CPU Info

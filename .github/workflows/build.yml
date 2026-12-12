@@ -334,7 +334,7 @@ jobs:
   d1-latest:
     # d1: the fork's rolling pre-release. Each green push to d1 replaces the Windows and Linux
     # builds under the one tag d1-latest, so a stable link always has the newest d1 build.
-    if: github.repository == 'p3n1cillin/d1reimagined-shadps4' && github.ref == 'refs/heads/d1' && github.event_name == 'push'
+    if: github.repository == 'p3n1cillin/project-tiger-shadps4' && github.ref == 'refs/heads/d1' && github.event_name == 'push'
     needs: [get-info, test, windows-sdl, linux-sdl, linux-sdl-gcc]
     runs-on: ubuntu-latest
     concurrency:
@@ -377,7 +377,7 @@ jobs:
           echo "- shadps4-d1-linux-appimage.zip: the Linux AppImage."
           echo "- SHA256SUMS.txt: checksums of both."
           echo
-          echo "This is the emulator only, with no game files. D1 Reimagined tester releases come from p3n1cillin/d1reimagined-source."
+          echo "This is the emulator only, with no game files. Project Tiger tester releases come from p3n1cillin/project-tiger-source."
         } > notes.md
         gh release delete d1-latest --cleanup-tag --yes || true
         gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/d1-latest" >/dev/null 2>&1 || true
